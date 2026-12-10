@@ -27,10 +27,11 @@ from pathlib import Path
 
 import numpy as np
 from dotenv import load_dotenv
+from elevenlabs import VoiceSettings
 from elevenlabs.client import ElevenLabs
 
 # ---------------------------------------------------------------------------
-# Defaults (tuned for fast-paced Shorts / Reels / TikTok voiceovers)
+# Defaults (tuned for crisp Shorts / Reels / TikTok voiceovers)
 # ---------------------------------------------------------------------------
 DEFAULT_SCRIPT_FILE = "script.txt"
 DEFAULT_MODEL_ID = "eleven_multilingual_v2"
@@ -38,12 +39,14 @@ DEFAULT_OUTPUT_FORMAT = "mp3_44100_128"
 DEFAULT_SPEED = 1.2
 SAMPLE_RATE = 44100
 
-# Silence removal defaults (sample-accurate dual-threshold DSP)
-DEFAULT_SILENCE_DB = -36.0       # Speech detection ceiling in dBFS
-DEFAULT_MIN_SILENCE_MS = 95.0    # Gaps >= this are cut; shorter stop-consonant gaps are kept
-DEFAULT_LINE_GAP_MS = 0.0        # 0ms = no pauses between lines
-DEFAULT_CROSSFADE_MS = 8.0       # Click-free cosine crossfade at every cut & join
+# Silence removal defaults (studio-tight dual-threshold DSP)
+DEFAULT_SILENCE_DB = -30.0       # Tight vocal-onset threshold (kills quiet room breaths)
+DEFAULT_MIN_SILENCE_MS = 85.0    # Gaps >= this are cut; natural stop consonants stay intact
+DEFAULT_LINE_GAP_MS = 0.0        # 0ms = zero pauses within same-speaker lines
+DEFAULT_SPEAKER_GAP_MS = 25.0    # Crisp 25ms separation on speaker turns (prevents collisions)
+DEFAULT_CROSSFADE_MS = 6.0       # Click-free cosine crossfade at every cut & join
 DEFAULT_TARGET_RMS_DB = -16.0    # Consistent punchy loudness across all speakers
+DEFAULT_MERGE_SAME_SPEAKER = True
 
 
 @dataclass
@@ -440,6 +443,106 @@ def list_account_voices(client: ElevenLabs) -> int:
     return 0
 
 
+TRAILING_CONTINUATION_WORDS = {
+    "a", "an", "the", "to", "of", "in", "on", "at", "for", "with", "from", "by",
+    "and", "or", "but", "so", "if", "that", "this", "these", "those", "most",
+    "very", "really", "super", "left", "is", "are", "was", "were", "be", "been",
+    "my", "your", "his", "her", "their", "our", "its", "has", "have", "had",
+}
+
+
+def merge_consecutive_speaker_lines(lines: list[ScriptLine]) -> list[ScriptLine]:
+    """
+    Merge consecutive lines from the same voice_id into one natural spoken block.
+    Prevents ElevenLabs from resetting pitch/energy and adding unnatural period drops
+    between consecutive fragments of the same speaker.
+    """
+    if not lines:
+        return []
+
+    merged: list[ScriptLine] = []
+    for item in lines:
+        if not merged or merged[-1].voice_id != item.voice_id:
+            merged.append(
+                ScriptLine(
+                    line_number=item.line_number,
+                    text=item.text.strip(),
+                    speaker=item.speaker,
+                    voice_id=item.voice_id,
+                )
+            )
+            continue
+
+        prev_text = merged[-1].text.rstrip()
+        next_text = item.text.lstrip()
+        if not prev_text:
+            merged[-1].text = next_text
+            continue
+
+        # Decide whether to join with a space (fragment continuation) or period (sentence boundary)
+        if prev_text[-1] in ".!?,;:—–-":
+            sep = " "
+        else:
+            prev_words = prev_text.split()
+            last_word = re.sub(r"[^a-zA-Z']", "", prev_words[-1]).lower() if prev_words else ""
+            if len(prev_words) >= 5 and last_word not in TRAILING_CONTINUATION_WORDS:
+                sep = ". "
+            else:
+                sep = " "
+
+        merged[-1].text = f"{prev_text}{sep}{next_text}"
+
+    return merged
+
+
+def split_speed_factors(speed: float) -> tuple[float, float]:
+    """
+    Use ElevenLabs native voice_settings.speed (0.7..1.2) first for artifact-free speed,
+    and only apply FFmpeg time-stretching for any speed outside ElevenLabs' native range.
+    """
+    if not math.isfinite(speed) or speed <= 0:
+        raise ValueError("Speed must be a finite number greater than 0.")
+    native_speed = max(0.7, min(1.2, speed))
+    post_speed = speed / native_speed
+    if abs(post_speed - 1.0) < 1e-3:
+        post_speed = 1.0
+    return round(native_speed, 3), post_speed
+
+
+def get_voice_settings_for_speed(
+    client: ElevenLabs,
+    voice_id: str,
+    native_speed: float,
+    settings_cache: dict[str, VoiceSettings] | None = None,
+) -> VoiceSettings:
+    """Fetch a voice's saved ElevenLabs settings and apply native speaking speed."""
+    cache_key = f"{voice_id}:{native_speed:.3f}"
+    if settings_cache is not None and cache_key in settings_cache:
+        return settings_cache[cache_key]
+
+    try:
+        base = client.voices.settings.get(voice_id=voice_id)
+        vs = VoiceSettings(
+            stability=base.stability if base.stability is not None else 0.5,
+            similarity_boost=base.similarity_boost if base.similarity_boost is not None else 0.75,
+            style=base.style if base.style is not None else 0.0,
+            use_speaker_boost=base.use_speaker_boost if base.use_speaker_boost is not None else True,
+            speed=native_speed,
+        )
+    except Exception:  # noqa: BLE001
+        vs = VoiceSettings(
+            stability=0.5,
+            similarity_boost=0.75,
+            style=0.0,
+            use_speaker_boost=True,
+            speed=native_speed,
+        )
+
+    if settings_cache is not None:
+        settings_cache[cache_key] = vs
+    return vs
+
+
 def generate_line_audio(
     client: ElevenLabs,
     line: ScriptLine,
@@ -448,6 +551,8 @@ def generate_line_audio(
     use_cache: bool,
     previous_text: str | None = None,
     next_text: str | None = None,
+    native_speed: float = 1.0,
+    voice_settings: VoiceSettings | None = None,
     max_retries: int = 3,
 ) -> tuple[bytes, bool]:
     """Generate MP3 audio bytes for one line via ElevenLabs (with local caching)."""
@@ -456,6 +561,7 @@ def generate_line_audio(
             line.voice_id,
             model_id,
             DEFAULT_OUTPUT_FORMAT,
+            f"spd={native_speed:.3f}",
             line.text,
             previous_text or "",
             next_text or "",
@@ -473,6 +579,10 @@ def generate_line_audio(
         "model_id": model_id,
         "output_format": DEFAULT_OUTPUT_FORMAT,
     }
+    if voice_settings is not None:
+        kwargs["voice_settings"] = voice_settings
+    elif abs(native_speed - 1.0) >= 1e-3:
+        kwargs["voice_settings"] = get_voice_settings_for_speed(client, line.voice_id, native_speed)
     if previous_text:
         kwargs["previous_text"] = previous_text
     if next_text:
@@ -657,21 +767,22 @@ def remove_silences_flawlessly(
     rms = np.sqrt(np.maximum(window_mean_sq, 1e-12))
     db = 20.0 * np.log10(rms)
 
-    # Adaptive hysteresis thresholds so quieter voices aren't over-clipped
-    voiced_frames = db[db > -55.0]
+    # Adaptive hysteresis thresholds: tight enough to reject room breaths (~-32dB),
+    # adaptive enough so quieter voices aren't over-clipped.
+    voiced_frames = db[db > -52.0]
     if voiced_frames.size == 0:
         return audio
 
     speech_ref_db = float(np.percentile(voiced_frames, 85))
-    speech_thresh_db = max(-48.0, min(silence_db, speech_ref_db - 20.0))
-    tail_thresh_db = max(-60.0, speech_thresh_db - 12.0)
+    speech_thresh_db = max(-44.0, min(silence_db, speech_ref_db - 18.0))
+    tail_thresh_db = max(-52.0, speech_thresh_db - 10.0)
 
     is_speech = (db >= speech_thresh_db).copy()
     if not np.any(is_speech):
         return audio
 
-    # Step 1: Bridge tiny micro-dips (< 24ms) caused by vocal fry / glottal pulses
-    max_micro_dip_frames = max(1, int(round(24.0 / hop_ms)))
+    # Step 1: Bridge tiny micro-dips (< 22ms) caused by vocal fry / glottal pulses
+    max_micro_dip_frames = max(1, int(round(22.0 / hop_ms)))
     padded0 = np.concatenate(([False], is_speech, [False]))
     ch0 = np.diff(padded0.astype(np.int8))
     raw_starts = np.where(ch0 == 1)[0]
@@ -687,18 +798,26 @@ def remove_silences_flawlessly(
     island_ends = np.where(changes == -1)[0]  # exclusive
 
     # Keep all real speech islands + protect crisp consonant bursts (e.g. final 't'/'k'/'p')
-    # Only discard tiny (<14ms), quiet, isolated blips far (>85ms) from real speech.
+    # Reject isolated quiet breaths (barely above threshold, <160ms, surrounded by silence)
+    # and tiny isolated clicks (<14ms).
     min_isolated_frames = max(1, int(round(14.0 / hop_ms)))
     near_speech_frames = int(round(85.0 / hop_ms))
-    major_mask = (island_ends - island_starts) >= min_isolated_frames
+    max_breath_frames = int(round(160.0 / hop_ms))
+
+    island_peaks = [float(np.max(db[s:e])) for s, e in zip(island_starts, island_ends)]
+    major_mask = [
+        (int(e - s) >= min_isolated_frames)
+        and not (int(e - s) <= max_breath_frames and pk < (speech_thresh_db + 4.0))
+        for s, e, pk in zip(island_starts, island_ends, island_peaks)
+    ]
 
     valid_islands: list[tuple[int, int]] = []
     for idx, (f_start, f_end) in enumerate(zip(island_starts, island_ends)):
         dur_frames = int(f_end - f_start)
-        peak_db = float(np.max(db[f_start:f_end]))
-        is_major = bool(major_mask[idx])
+        peak_db = island_peaks[idx]
+        is_major = major_mask[idx]
 
-        # Check proximity to any adjacent major speech island (protects final plosive bursts)
+        # Protect consonant bursts & quiet word tails directly adjacent to real speech
         near_prev = idx > 0 and major_mask[idx - 1] and (f_start - island_ends[idx - 1]) <= near_speech_frames
         near_next = (
             idx + 1 < len(island_starts)
@@ -713,9 +832,10 @@ def remove_silences_flawlessly(
     if not valid_islands:
         return audio
 
-    # Step 3: Expand each island outward into soft consonant onsets & decaying word tails
-    max_expand_left = int(round(65.0 / hop_ms))
-    max_expand_right = int(round(85.0 / hop_ms))
+    # Step 3: Surgical expansion outward into consonant attack & decaying word release
+    # (Tight caps prevent keeping long quiet breaths while preserving crisp s/t/f/p endings)
+    max_expand_left = int(round(28.0 / hop_ms))
+    max_expand_right = int(round(38.0 / hop_ms))
     num_frames = db.size
 
     expanded_intervals: list[tuple[int, int]] = []
@@ -747,9 +867,9 @@ def remove_silences_flawlessly(
         else:
             merged.append([s_start, s_end])
 
-    # Step 5: Add micro safety padding without ever overlapping adjacent cut segments
-    pre_pad_samples = int(round(10.0 * sample_rate / 1000.0))
-    post_pad_samples = int(round(14.0 * sample_rate / 1000.0))
+    # Step 5: Add crisp micro safety padding without ever overlapping adjacent cut segments
+    pre_pad_samples = int(round(8.0 * sample_rate / 1000.0))
+    post_pad_samples = int(round(10.0 * sample_rate / 1000.0))
     padded_intervals: list[list[int]] = [
         [max(0, s - pre_pad_samples), min(audio.size, e + post_pad_samples)]
         for s, e in merged
@@ -805,6 +925,116 @@ def normalize_loudness(
         scaled = scaled * np.float32(peak_limit / peak)
 
     return scaled
+
+
+def normalize_clips_by_speaker(
+    clips: list[np.ndarray],
+    voice_ids: list[str],
+    target_rms_db: float = DEFAULT_TARGET_RMS_DB,
+    peak_ceiling_db: float = -1.0,
+) -> list[np.ndarray]:
+    """
+    Match loudness per speaker across the whole script (instead of pumping tiny
+    2-word fragments independently), then protect peaks cleanly.
+    """
+    if not clips:
+        return []
+
+    target_rms = 10.0 ** (target_rms_db / 20.0)
+    peak_limit = float(10.0 ** (peak_ceiling_db / 20.0))
+
+    # Compute combined speech RMS per unique voice_id
+    sum_sq_by_voice: dict[str, float] = {}
+    count_by_voice: dict[str, int] = {}
+    for clip, vid in zip(clips, voice_ids):
+        if clip.size == 0:
+            continue
+        sum_sq_by_voice[vid] = sum_sq_by_voice.get(vid, 0.0) + float(np.sum(np.square(clip, dtype=np.float64)))
+        count_by_voice[vid] = count_by_voice.get(vid, 0) + clip.size
+
+    gain_by_voice: dict[str, float] = {}
+    for vid, total_sq in sum_sq_by_voice.items():
+        n = count_by_voice.get(vid, 0)
+        if n > 0:
+            rms = math.sqrt(total_sq / n)
+            gain_by_voice[vid] = min(target_rms / rms, 4.0) if rms >= 1e-6 else 1.0
+        else:
+            gain_by_voice[vid] = 1.0
+
+    normalized: list[np.ndarray] = []
+    for clip, vid in zip(clips, voice_ids):
+        if clip.size == 0:
+            normalized.append(clip)
+            continue
+        scaled = clip * np.float32(gain_by_voice.get(vid, 1.0))
+        peak = float(np.max(np.abs(scaled)))
+        if peak > peak_limit:
+            scaled = scaled * np.float32(peak_limit / peak)
+        normalized.append(scaled)
+
+    return normalized
+
+
+def stitch_dialogue_clips(
+    clips: list[np.ndarray],
+    voice_ids: list[str],
+    crossfade_ms: float = DEFAULT_CROSSFADE_MS,
+    line_gap_ms: float = DEFAULT_LINE_GAP_MS,
+    speaker_gap_ms: float = DEFAULT_SPEAKER_GAP_MS,
+    sample_rate: int = SAMPLE_RATE,
+) -> np.ndarray:
+    """
+    Stitch clips with zero pause inside same-speaker lines and a crisp micro-separation
+    (speaker_gap_ms, default 25ms) on speaker turns so voices never collide.
+    """
+    pairs = [(c, v) for c, v in zip(clips, voice_ids) if c.size > 0]
+    if not pairs:
+        return np.zeros(0, dtype=np.float32)
+    if len(pairs) == 1:
+        return pairs[0][0].copy()
+
+    result = pairs[0][0].copy()
+    prev_vid = pairs[0][1]
+    xfade_samples = max(0, int(round(crossfade_ms * sample_rate / 1000.0)))
+    edge_fade = min(int(round(4.0 * sample_rate / 1000.0)), 256)
+
+    for nxt, vid in pairs[1:]:
+        is_turn_change = vid != prev_vid
+        gap_ms = max(line_gap_ms, speaker_gap_ms) if is_turn_change else line_gap_ms
+        gap_samples = max(0, int(round(gap_ms * sample_rate / 1000.0)))
+
+        if gap_samples > 0:
+            # Clean micro-fade at boundary + crisp separation gap (zero clicks, zero collision)
+            s_prev = result
+            f_out = min(edge_fade, s_prev.size // 4)
+            if f_out > 1:
+                ramp_out = 0.5 * (1.0 + np.cos(np.linspace(0.0, np.pi, f_out, dtype=np.float32)))
+                s_prev = s_prev.copy()
+                s_prev[-f_out:] *= ramp_out
+
+            s_nxt = nxt.copy()
+            f_in = min(edge_fade, s_nxt.size // 4)
+            if f_in > 1:
+                ramp_in = 0.5 * (1.0 - np.cos(np.linspace(0.0, np.pi, f_in, dtype=np.float32)))
+                s_nxt[:f_in] *= ramp_in
+
+            gap_arr = np.zeros(gap_samples, dtype=np.float32)
+            result = np.concatenate([s_prev, gap_arr, s_nxt])
+        else:
+            # Seamless zero-pause cosine crossfade
+            n = min(xfade_samples, result.size // 2, nxt.size // 2)
+            if n <= 1:
+                result = np.concatenate([result, nxt])
+            else:
+                t = np.linspace(0.0, np.pi, n, dtype=np.float32)
+                fade_out = 0.5 * (1.0 + np.cos(t))
+                fade_in = 0.5 * (1.0 - np.cos(t))
+                blended = result[-n:] * fade_out + nxt[:n] * fade_in
+                result = np.concatenate([result[:-n], blended, nxt[n:]])
+
+        prev_vid = vid
+
+    return result
 
 
 def export_audio(
@@ -897,7 +1127,18 @@ def parse_args() -> argparse.Namespace:
         "--line-gap-ms",
         type=float,
         default=DEFAULT_LINE_GAP_MS,
-        help=f"Pause in ms between lines (default: {DEFAULT_LINE_GAP_MS} = no pauses)",
+        help=f"Pause in ms between same-speaker lines (default: {DEFAULT_LINE_GAP_MS} = no pauses)",
+    )
+    parser.add_argument(
+        "--speaker-gap-ms",
+        type=float,
+        default=DEFAULT_SPEAKER_GAP_MS,
+        help=f"Crisp separation in ms on speaker changes (default: {DEFAULT_SPEAKER_GAP_MS})",
+    )
+    parser.add_argument(
+        "--no-merge",
+        action="store_true",
+        help="Do not merge consecutive lines from the same speaker into one generation",
     )
     parser.add_argument(
         "--crossfade-ms",
@@ -965,7 +1206,9 @@ def main() -> int:
 
     try:
         ffmpeg_path = ensure_ffmpeg()
-        lines = parse_script_file(script_path)
+        parsed_lines = parse_script_file(script_path)
+        lines = parsed_lines if args.no_merge else merge_consecutive_speaker_lines(parsed_lines)
+        native_speed, post_speed = split_speed_factors(args.speed)
     except Exception as exc:  # noqa: BLE001
         print(f"\nERROR: {exc}")
         return 1
@@ -975,20 +1218,27 @@ def main() -> int:
         unique_speakers[item.speaker] = item.voice_id
 
     print(f"Script   : {script_path}")
-    print(f"Lines    : {len(lines)}")
+    print(f"Lines    : {len(parsed_lines)} raw -> {len(lines)} spoken blocks")
     print(
         "Voices   : "
         + ", ".join(f"{spk} ({vid})" for spk, vid in unique_speakers.items())
     )
     print(f"Model    : {args.model}")
-    print(f"Speed    : {args.speed}x (pitch-preserved)")
-    print(f"Pauses   : {args.line_gap_ms:.0f}ms gap | cut silences >= {args.min_silence_ms:.0f}ms")
+    print(
+        f"Speed    : {args.speed}x (ElevenLabs native {native_speed:.2f}x"
+        + (f" + FFmpeg {post_speed:.2f}x)" if post_speed != 1.0 else ", zero time-stretch)")
+    )
+    print(
+        f"Cuts     : {args.silence_db:.0f}dB | pauses >= {args.min_silence_ms:.0f}ms "
+        f"| speaker turn {args.speaker_gap_ms:.0f}ms"
+    )
     print("-" * 64)
 
     client = ElevenLabs(api_key=api_key, timeout=45.0)
-    processed_clips: list[np.ndarray] = []
+    settings_cache: dict[str, VoiceSettings] = {}
+    raw_cleaned_clips: list[np.ndarray] = []
+    clip_voice_ids: list[str] = []
     total_raw_secs = 0.0
-    total_clean_secs = 0.0
     clips_dir = output_path.parent / f"{script_path.stem}_clips"
 
     for idx, line in enumerate(lines, start=1):
@@ -1007,6 +1257,7 @@ def main() -> int:
         print(f"[{idx:02d}/{len(lines):02d}] {line.speaker:<10} | \"{preview}\"")
 
         try:
+            vs = get_voice_settings_for_speed(client, line.voice_id, native_speed, settings_cache)
             mp3_bytes, from_cache = generate_line_audio(
                 client=client,
                 line=line,
@@ -1015,11 +1266,13 @@ def main() -> int:
                 use_cache=not args.no_cache,
                 previous_text=prev_text,
                 next_text=next_text,
+                native_speed=native_speed,
+                voice_settings=vs,
             )
             sped_audio = decode_and_speedup(
                 mp3_bytes=mp3_bytes,
                 ffmpeg_path=ffmpeg_path,
-                speed=args.speed,
+                speed=post_speed,
             )
             cleaned_audio = remove_silences_flawlessly(
                 audio=sped_audio,
@@ -1027,7 +1280,6 @@ def main() -> int:
                 min_silence_ms=args.min_silence_ms,
                 crossfade_ms=args.crossfade_ms,
             )
-            cleaned_audio = normalize_loudness(cleaned_audio)
         except Exception as exc:  # noqa: BLE001
             print(f"\nERROR on line {line.line_number}: {exc}")
             return 1
@@ -1036,7 +1288,6 @@ def main() -> int:
         clean_dur = cleaned_audio.size / SAMPLE_RATE
         cut_dur = max(0.0, raw_dur - clean_dur)
         total_raw_secs += raw_dur
-        total_clean_secs += clean_dur
 
         source_tag = "cached" if from_cache else "API"
         print(
@@ -1044,22 +1295,28 @@ def main() -> int:
             f"(cut {cut_dur:.2f}s silence)"
         )
 
-        if args.save_clips:
+        raw_cleaned_clips.append(cleaned_audio)
+        clip_voice_ids.append(line.voice_id)
+
+    # Match loudness per speaker (balanced across voices, zero fragment pumping)
+    processed_clips = normalize_clips_by_speaker(raw_cleaned_clips, clip_voice_ids)
+
+    if args.save_clips:
+        for idx, (line, clip) in enumerate(zip(lines, processed_clips), start=1):
             safe_spk = re.sub(r"[^A-Za-z0-9_-]+", "_", line.speaker).strip("_")
             clip_path = clips_dir / f"{idx:02d}_{safe_spk}.mp3"
-            export_audio(cleaned_audio, clip_path, ffmpeg_path)
-
-        processed_clips.append(cleaned_audio)
+            export_audio(clip, clip_path, ffmpeg_path)
 
     print("-" * 64)
-    print("Stitching all voices with zero pauses & click-free crossfades...")
+    print("Stitching all voices with crisp turn timing & click-free crossfades...")
 
-    final_audio = crossfade_concat(
+    final_audio = stitch_dialogue_clips(
         processed_clips,
+        clip_voice_ids,
         crossfade_ms=args.crossfade_ms,
-        gap_ms=args.line_gap_ms,
+        line_gap_ms=args.line_gap_ms,
+        speaker_gap_ms=args.speaker_gap_ms,
     )
-    final_audio = normalize_loudness(final_audio)
 
     export_audio(final_audio, output_path, ffmpeg_path)
     wav_path: Path | None = None

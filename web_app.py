@@ -35,23 +35,28 @@ from pydantic import BaseModel, Field
 from generate_voiceover import (
     DEFAULT_CROSSFADE_MS,
     DEFAULT_LINE_GAP_MS,
+    DEFAULT_MERGE_SAME_SPEAKER,
     DEFAULT_MIN_SILENCE_MS,
     DEFAULT_MODEL_ID,
     DEFAULT_SILENCE_DB,
+    DEFAULT_SPEAKER_GAP_MS,
     DEFAULT_SPEED,
     DEFAULT_VOICE_ID,
     DEFAULT_VOICE_NAME,
     SAMPLE_RATE,
     ScriptLine,
-    crossfade_concat,
     decode_and_speedup,
     ensure_ffmpeg,
     export_audio,
     extract_api_error,
     generate_line_audio,
-    normalize_loudness,
+    get_voice_settings_for_speed,
+    merge_consecutive_speaker_lines,
+    normalize_clips_by_speaker,
     parse_script_text,
     remove_silences_flawlessly,
+    split_speed_factors,
+    stitch_dialogue_clips,
 )
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -94,6 +99,7 @@ class ParseRequest(BaseModel):
     default_voice_id: str = Field(default=DEFAULT_VOICE_ID)
     default_speaker: str = Field(default=DEFAULT_VOICE_NAME)
     voice_catalog: dict[str, str] | None = Field(default=None)
+    merge_same_speaker: bool = Field(default=DEFAULT_MERGE_SAME_SPEAKER)
 
 
 class GenerateRequest(BaseModel):
@@ -104,10 +110,12 @@ class GenerateRequest(BaseModel):
     default_voice_id: str = Field(default=DEFAULT_VOICE_ID)
     default_speaker: str = Field(default=DEFAULT_VOICE_NAME)
     voice_catalog: dict[str, str] | None = Field(default=None)
+    merge_same_speaker: bool = Field(default=DEFAULT_MERGE_SAME_SPEAKER)
     speed: float = Field(default=DEFAULT_SPEED, ge=0.5, le=2.5)
     silence_db: float = Field(default=DEFAULT_SILENCE_DB, ge=-60.0, le=-15.0)
     min_silence_ms: float = Field(default=DEFAULT_MIN_SILENCE_MS, ge=40.0, le=500.0)
     line_gap_ms: float = Field(default=DEFAULT_LINE_GAP_MS, ge=0.0, le=1000.0)
+    speaker_gap_ms: float = Field(default=DEFAULT_SPEAKER_GAP_MS, ge=0.0, le=500.0)
     crossfade_ms: float = Field(default=DEFAULT_CROSSFADE_MS, ge=0.0, le=40.0)
     use_cache: bool = Field(default=True)
 
@@ -180,7 +188,7 @@ async def health() -> dict[str, Any]:
 @app.post("/api/parse")
 async def parse_endpoint(req: ParseRequest) -> dict[str, Any]:
     try:
-        lines = parse_script_text(
+        raw_lines = parse_script_text(
             req.script_text,
             source_name="script.txt",
             default_voice_id=req.default_voice_id or DEFAULT_VOICE_ID,
@@ -190,13 +198,20 @@ async def parse_endpoint(req: ParseRequest) -> dict[str, Any]:
     except ValueError as exc:
         return {"ok": False, "error": str(exc), "lines": [], "voices": []}
 
+    lines = (
+        merge_consecutive_speaker_lines(raw_lines)
+        if req.merge_same_speaker
+        else raw_lines
+    )
+
     voices_map: dict[str, str] = {}
     for line in lines:
         voices_map[line.speaker] = line.voice_id
 
     return {
         "ok": True,
-        "line_count": len(lines),
+        "line_count": len(raw_lines),
+        "block_count": len(lines),
         "char_count": sum(len(l.text) for l in lines),
         "voices": [
             {"speaker": spk, "voice_id": vid} for spk, vid in voices_map.items()
@@ -259,7 +274,7 @@ async def generate_endpoint(req: GenerateRequest) -> StreamingResponse:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
     try:
-        lines = parse_script_text(
+        raw_lines = parse_script_text(
             req.script_text,
             source_name="script.txt",
             default_voice_id=req.default_voice_id or DEFAULT_VOICE_ID,
@@ -269,11 +284,18 @@ async def generate_endpoint(req: GenerateRequest) -> StreamingResponse:
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    if len(lines) > MAX_SCRIPT_LINES:
+    if len(raw_lines) > MAX_SCRIPT_LINES:
         raise HTTPException(
             status_code=400,
-            detail=f"Script has {len(lines)} lines (web limit is {MAX_SCRIPT_LINES} lines per run).",
+            detail=f"Script has {len(raw_lines)} lines (web limit is {MAX_SCRIPT_LINES} lines per run).",
         )
+
+    lines = (
+        merge_consecutive_speaker_lines(raw_lines)
+        if req.merge_same_speaker
+        else raw_lines
+    )
+    native_speed, post_speed = split_speed_factors(req.speed)
 
     async def event_stream() -> AsyncIterator[str]:
         loop = asyncio.get_running_loop()
@@ -301,7 +323,14 @@ async def generate_endpoint(req: GenerateRequest) -> StreamingResponse:
                 client = ElevenLabs(api_key=api_key, timeout=45.0)
                 cache_dir = get_scoped_cache_dir(api_key)
 
-                # Build per-line jobs with same-speaker context continuity
+                # Pre-fetch each unique voice's saved ElevenLabs settings once with native speed
+                settings_cache = {}
+                for vid in {l.voice_id for l in lines}:
+                    if cancel_event.is_set():
+                        return
+                    get_voice_settings_for_speed(client, vid, native_speed, settings_cache)
+
+                # Build per-block jobs with same-speaker context continuity
                 job_inputs: list[tuple[int, ScriptLine, str | None, str | None]] = []
                 for idx, line in enumerate(lines):
                     prev_text = (
@@ -323,6 +352,7 @@ async def generate_endpoint(req: GenerateRequest) -> StreamingResponse:
                     if cancel_event.is_set():
                         return None
                     idx, line, prev_text, next_text = item
+                    vs = settings_cache.get(f"{line.voice_id}:{native_speed:.3f}")
                     mp3_bytes, from_cache = generate_line_audio(
                         client=client,
                         line=line,
@@ -331,13 +361,15 @@ async def generate_endpoint(req: GenerateRequest) -> StreamingResponse:
                         use_cache=req.use_cache,
                         previous_text=prev_text,
                         next_text=next_text,
+                        native_speed=native_speed,
+                        voice_settings=vs,
                     )
                     if cancel_event.is_set():
                         return None
                     sped_audio = decode_and_speedup(
                         mp3_bytes=mp3_bytes,
                         ffmpeg_path=ffmpeg_path,
-                        speed=req.speed,
+                        speed=post_speed,
                     )
                     cleaned_audio = remove_silences_flawlessly(
                         audio=sped_audio,
@@ -345,7 +377,6 @@ async def generate_endpoint(req: GenerateRequest) -> StreamingResponse:
                         min_silence_ms=req.min_silence_ms,
                         crossfade_ms=req.crossfade_ms,
                     )
-                    cleaned_audio = normalize_loudness(cleaned_audio)
 
                     raw_dur = sped_audio.size / SAMPLE_RATE
                     clean_dur = cleaned_audio.size / SAMPLE_RATE
@@ -353,6 +384,7 @@ async def generate_endpoint(req: GenerateRequest) -> StreamingResponse:
                         "index": idx,
                         "line_number": line.line_number,
                         "speaker": line.speaker,
+                        "voice_id": line.voice_id,
                         "text": line.text,
                         "from_cache": from_cache,
                         "raw_duration": round(raw_dur, 3),
@@ -410,14 +442,21 @@ async def generate_endpoint(req: GenerateRequest) -> StreamingResponse:
                 )
 
                 ordered_results = [r for r in results if r is not None]
-                clips: list[np.ndarray] = [r["audio"] for r in ordered_results]
+                raw_clips: list[np.ndarray] = [r["audio"] for r in ordered_results]
+                clip_vids: list[str] = [r["voice_id"] for r in ordered_results]
 
-                final_audio = crossfade_concat(
-                    clips,
+                # Per-speaker loudness normalization (balanced voices, zero fragment pumping)
+                balanced_clips = normalize_clips_by_speaker(raw_clips, clip_vids)
+                for r, norm_clip in zip(ordered_results, balanced_clips):
+                    r["audio"] = norm_clip
+
+                final_audio = stitch_dialogue_clips(
+                    balanced_clips,
+                    clip_vids,
                     crossfade_ms=req.crossfade_ms,
-                    gap_ms=req.line_gap_ms,
+                    line_gap_ms=req.line_gap_ms,
+                    speaker_gap_ms=req.speaker_gap_ms,
                 )
-                final_audio = normalize_loudness(final_audio)
 
                 job_id = uuid.uuid4().hex
                 safe_name = sanitize_filename(req.filename)

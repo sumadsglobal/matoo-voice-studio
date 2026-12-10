@@ -14,7 +14,7 @@ oh my gosh, hes so ugly - adam VOICE ID: pNInz6obpgDQGcFmaJgB
 guys i left his image on my profile - adam VOICE ID: pNInz6obpgDQGcFmaJgB`;
 
   const KEY_STORAGE = "matoo_elevenlabs_api_key";
-  const PREFS_STORAGE = "matoo_studio_prefs_v1";
+  const PREFS_STORAGE = "matoo_studio_prefs_v2";
   const SCRIPT_STORAGE = "matoo_last_script_v1";
 
   // Top bar & API Key elements
@@ -64,10 +64,12 @@ guys i left his image on my profile - adam VOICE ID: pNInz6obpgDQGcFmaJgB`;
   const speedPresets = document.getElementById("speedPresets");
   const defaultVoiceSelect = document.getElementById("defaultVoiceSelect");
   const modelSelect = document.getElementById("modelSelect");
+  const mergeSameSpeakerCheckbox = document.getElementById("mergeSameSpeakerCheckbox");
   const useCacheCheckbox = document.getElementById("useCacheCheckbox");
   const silenceDbInput = document.getElementById("silenceDbInput");
   const minSilenceInput = document.getElementById("minSilenceInput");
   const lineGapInput = document.getElementById("lineGapInput");
+  const speakerGapInput = document.getElementById("speakerGapInput");
   const crossfadeInput = document.getElementById("crossfadeInput");
 
   // Generation & progress
@@ -289,6 +291,8 @@ guys i left his image on my profile - adam VOICE ID: pNInz6obpgDQGcFmaJgB`;
           speed: Number(speedSlider.value),
           defaultVoiceId: defaultVoiceSelect.value,
           model: modelSelect.value,
+          mergeSameSpeaker: mergeSameSpeakerCheckbox.checked,
+          speakerGap: Number(speakerGapInput.value),
           lineGap: Number(lineGapInput.value),
           minSilence: Number(minSilenceInput.value),
           silenceDb: Number(silenceDbInput.value),
@@ -311,6 +315,8 @@ guys i left his image on my profile - adam VOICE ID: pNInz6obpgDQGcFmaJgB`;
         defaultVoiceSelect.value = p.defaultVoiceId;
       }
       if (p.model) modelSelect.value = p.model;
+      if (typeof p.mergeSameSpeaker === "boolean") mergeSameSpeakerCheckbox.checked = p.mergeSameSpeaker;
+      if (typeof p.speakerGap === "number") speakerGapInput.value = String(p.speakerGap);
       if (typeof p.lineGap === "number") lineGapInput.value = String(p.lineGap);
       if (typeof p.minSilence === "number") minSilenceInput.value = String(p.minSilence);
       if (typeof p.silenceDb === "number") silenceDbInput.value = String(p.silenceDb);
@@ -326,7 +332,12 @@ guys i left his image on my profile - adam VOICE ID: pNInz6obpgDQGcFmaJgB`;
     scheduleParse(true);
   });
 
-  [modelSelect, lineGapInput, minSilenceInput, silenceDbInput, crossfadeInput, useCacheCheckbox].forEach((el) =>
+  mergeSameSpeakerCheckbox.addEventListener("change", () => {
+    savePrefs();
+    scheduleParse(true);
+  });
+
+  [modelSelect, speakerGapInput, lineGapInput, minSilenceInput, silenceDbInput, crossfadeInput, useCacheCheckbox].forEach((el) =>
     el.addEventListener("change", savePrefs)
   );
 
@@ -554,6 +565,7 @@ guys i left his image on my profile - adam VOICE ID: pNInz6obpgDQGcFmaJgB`;
           default_voice_id: defVoice.voice_id,
           default_speaker: defVoice.speaker,
           voice_catalog: getVoiceCatalogMap(),
+          merge_same_speaker: mergeSameSpeakerCheckbox.checked,
         }),
       });
       const data = await resp.json();
@@ -568,9 +580,14 @@ guys i left his image on my profile - adam VOICE ID: pNInz6obpgDQGcFmaJgB`;
         .map((v) => `<span class="speaker-tag">${escapeHtml(v.speaker)}</span>`)
         .join("");
 
+      const blockNote =
+        data.block_count && data.block_count !== data.line_count
+          ? ` &rarr; <strong>${data.block_count}</strong> turns`
+          : "";
+
       parseStatus.className = "sheet-footer";
       parseStatus.innerHTML = `
-        <span><strong>${data.line_count}</strong> lines &middot; <span class="mono">${data.char_count}</span> chars</span>
+        <span><strong>${data.line_count}</strong> lines${blockNote} &middot; <span class="mono">${data.char_count}</span> chars</span>
         <div class="speaker-tags">${tags}</div>
       `;
     } catch {
@@ -631,10 +648,12 @@ guys i left his image on my profile - adam VOICE ID: pNInz6obpgDQGcFmaJgB`;
       default_voice_id: defVoice.voice_id,
       default_speaker: defVoice.speaker,
       voice_catalog: getVoiceCatalogMap(),
+      merge_same_speaker: mergeSameSpeakerCheckbox.checked,
       speed: Number(speedSlider.value),
       silence_db: Number(silenceDbInput.value),
       min_silence_ms: Number(minSilenceInput.value),
       line_gap_ms: Number(lineGapInput.value),
+      speaker_gap_ms: Number(speakerGapInput.value),
       crossfade_ms: Number(crossfadeInput.value),
       use_cache: useCacheCheckbox.checked,
     };
