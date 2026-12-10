@@ -7,6 +7,9 @@ Usage:
     python generate_voiceover.py my_script.txt       # Uses a custom .txt script
     python generate_voiceover.py --speed 1.2         # Customize speed (default: 1.2x)
     python generate_voiceover.py --no-cache          # Force fresh ElevenLabs generation
+    python generate_voiceover.py --model eleven_v3   # Use the model you pick on the website
+    python generate_voiceover.py --speed-mode native # ElevenLabs' own speed setting (max 1.2x)
+    python generate_voiceover.py --list-models       # Show the models on your account
 
 Or simply double-click RUN.bat (or drag & drop any .txt file onto RUN.bat).
 """
@@ -15,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import math
 import os
 import re
@@ -22,19 +26,20 @@ import shutil
 import subprocess
 import sys
 import time
-from dataclasses import dataclass
+import uuid
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
 from dotenv import load_dotenv
-from elevenlabs import VoiceSettings
+from elevenlabs import DialogueInput, ToDialogueSettingsResponseModel, VoiceSettings
 from elevenlabs.client import ElevenLabs
 
 # ---------------------------------------------------------------------------
 # Defaults (tuned for crisp Shorts / Reels / TikTok voiceovers)
 # ---------------------------------------------------------------------------
 DEFAULT_SCRIPT_FILE = "script.txt"
-DEFAULT_MODEL_ID = "eleven_multilingual_v2"
+DEFAULT_MODEL_ID = "eleven_v4"
 DEFAULT_OUTPUT_FORMAT = "mp3_44100_128"
 DEFAULT_SPEED = 1.2
 SAMPLE_RATE = 44100
@@ -47,6 +52,46 @@ DEFAULT_SPEAKER_GAP_MS = 25.0    # Crisp 25ms separation on speaker turns (preve
 DEFAULT_CROSSFADE_MS = 6.0       # Click-free cosine crossfade at every cut & join
 DEFAULT_TARGET_RMS_DB = -16.0    # Consistent punchy loudness across all speakers
 DEFAULT_MERGE_SAME_SPEAKER = True
+MAX_MERGED_CHARS = 2000          # Never merge one speaker's lines into a request longer than this
+
+# How the speed-up is done:
+#   "after"  - ElevenLabs speaks at normal speed with the voice's own saved settings (exactly what
+#              the ElevenLabs website gives you), then FFmpeg speeds it up, like an editor would.
+#   "native" - ElevenLabs' own speed setting (0.7x-1.2x). Smoother, but changes the delivery.
+SPEED_MODES = ("after", "native")
+DEFAULT_SPEED_MODE = "after"
+
+# What each ElevenLabs model accepts (from GET /v1/models). Unknown models get the safe path:
+# no speed setting, no previous/next-line context, speed-up done after generation.
+MODEL_MAX_CHARS = {
+    "eleven_v4": 100_000,
+    "eleven_v4_turbo": 100_000,
+    "eleven_v3": 5_000,
+    "eleven_v3_conversational": 5_000,
+    "eleven_multilingual_v2": 10_000,
+    "eleven_flash_v2_5": 40_000,
+    "eleven_turbo_v2_5": 40_000,
+    "eleven_flash_v2": 30_000,
+    "eleven_turbo_v2": 30_000,
+}
+UNKNOWN_MODEL_MAX_CHARS = 5_000
+NATIVE_SPEED_MODELS = {"eleven_multilingual_v2", "eleven_flash_v2_5", "eleven_turbo_v2_5"}
+CONTEXT_TEXT_MODELS = {
+    "eleven_multilingual_v2", "eleven_flash_v2_5", "eleven_turbo_v2_5", "eleven_flash_v2", "eleven_turbo_v2",
+}
+STYLE_MODELS = {"eleven_multilingual_v2"}
+SPEAKER_BOOST_MODELS = {"eleven_multilingual_v2", "eleven_v3_conversational"}
+
+# The ElevenLabs website makes Eleven v4 audio through its Dialogue feature, one line per
+# request, with these settings (seen in the account's generation history). The tool does the
+# same for these models, so the voices come out the way they do on the website.
+DIALOGUE_MODELS = {"eleven_v4"}
+WEBSITE_DIALOGUE_SETTINGS = {"stability": 0.5, "similarity": 1.0}
+DIALOGUE_MAX_CHARS = 2_000  # ElevenLabs: keep one Dialogue request at or under 2,000 characters
+
+
+def uses_website_dialogue(model_id: str) -> bool:
+    return model_id in DIALOGUE_MODELS
 
 
 @dataclass
@@ -55,6 +100,11 @@ class ScriptLine:
     text: str
     speaker: str
     voice_id: str
+    # How the voice was chosen: "tag" (VOICE ID / alias), "name" (matched a voice name),
+    # "auto" (no match, a free built-in voice was picked) or "default" (no speaker on the line)
+    voice_source: str = "tag"
+    voice_name: str | None = None      # Display name, when known (e.g. "Adam - Compelling")
+    voice_category: str | None = None  # "premade", "professional", "cloned", ... when known
 
 
 # Standard ElevenLabs premade voices (used for smart name auto-matching & plain-text fallback)
@@ -111,8 +161,9 @@ PREFIX_BRACKET_RE = re.compile(
 )
 
 # Suffix speaker after dash or pipe: "hello world - adam" / "hello world — adam" / "hello | adam"
+# Greedy text = split at the LAST dash, so "so - i was thinking - adam" keeps "adam" out of the dialogue.
 SUFFIX_DASH_RE = re.compile(
-    r"^(?P<text>.+?)\s+(?:-|–|—)\s+(?P<speaker>[^:\r\n?!]{1,32})\s*$"
+    r"^(?P<text>.+)\s+(?:-|–|—)\s+(?P<speaker>[^:\r\n?!]{1,32})\s*$"
 )
 SUFFIX_PAREN_RE = re.compile(
     r"^(?P<text>.+?)\s*[\(\[](?P<speaker>[A-Za-z][A-Za-z0-9 _.-]{0,24})[\)\]]\s*$"
@@ -145,12 +196,47 @@ def _looks_like_speaker_name(token: str) -> bool:
     return 1 <= len(words) <= 3
 
 
+def _short_voice_name(name: str) -> str:
+    """'Adam - Compelling' -> 'adam', 'Liam – Energetic' -> 'liam'."""
+    return re.split(r"[-–—]", name.strip().lower(), maxsplit=1)[0].strip()
+
+
+def _catalog_entries(voice_catalog: object) -> list[tuple[str, str, str]]:
+    """
+    Normalize an account voice catalog to [(name, voice_id, category)] with the user's own
+    voices (library, cloned, professional...) BEFORE ElevenLabs' premade ones, so a script
+    name like "adam" picks *your* Adam rather than the built-in Adam.
+    Accepts the legacy {name: voice_id} dict or a list of {name, voice_id, category}.
+    """
+    if not voice_catalog:
+        return []
+    if isinstance(voice_catalog, dict):
+        items: list[object] = [
+            {"name": k, "voice_id": v, "category": "unknown"} for k, v in voice_catalog.items()
+        ]
+    else:
+        items = list(voice_catalog)  # type: ignore[call-overload]
+
+    entries: list[tuple[str, str, str]] = []
+    for item in items:
+        if isinstance(item, dict):
+            name, vid, cat = item.get("name"), item.get("voice_id"), item.get("category")
+        else:
+            name = getattr(item, "name", None)
+            vid = getattr(item, "voice_id", None)
+            cat = getattr(item, "category", None)
+        if name and vid:
+            entries.append((str(name).strip(), str(vid).strip(), str(cat or "unknown")))
+    entries.sort(key=lambda e: 1 if e[2] == "premade" else 0)  # stable: keeps order within groups
+    return entries
+
+
 def parse_script_text(
     raw_text: str,
     source_name: str = "script.txt",
     default_voice_id: str = DEFAULT_VOICE_ID,
     default_speaker: str = DEFAULT_VOICE_NAME,
-    voice_catalog: dict[str, str] | None = None,
+    voice_catalog: object = None,
 ) -> list[ScriptLine]:
     """
     Universal, forgiving script parser. Accepts virtually any format:
@@ -160,201 +246,234 @@ def parse_script_text(
       - `dialogue | speaker | <voice_id>` or `dialogue - <voice_id>`
       - Screenplay blocks (`speaker:` or `speaker VOICE ID: <id>` on its own line)
       - Plain text lines with no speaker/ID at all (uses previous or default voice)
+
+    Every line records how its voice was chosen (ScriptLine.voice_source):
+      tag     - a VOICE ID given for that speaker anywhere in the script (it also applies
+                to the speaker's earlier, untagged lines), or a "name = <id>" alias
+      name    - a voice with that name: your account's own voices first, then its premade
+                voices, then ElevenLabs' built-in list
+      auto    - no match: a built-in voice that no other speaker in the script uses
+      default - no speaker on the line and none before it: the default voice
     """
     cleaned_text = raw_text.lstrip("\ufeff")
-    lines: list[ScriptLine] = []
 
-    # Build lookup map: account voices -> built-in premade voices -> user-defined aliases
-    catalog_lookup: dict[str, str] = {name: vid for name, vid in BUILTIN_PREMADE_VOICES}
-    if voice_catalog:
-        for name, vid in voice_catalog.items():
-            norm = name.strip().lower()
-            if norm and vid:
-                catalog_lookup[norm] = vid
-                # Also index first word before "-" (e.g. "Adam - Dominant, Firm" -> "adam")
-                short = norm.split("-")[0].strip()
-                if short and short not in catalog_lookup:
-                    catalog_lookup[short] = vid
+    # Name lookup, highest priority first: account voices (yours before premade), then built-ins
+    name_index: dict[str, tuple[str, str, str]] = {}  # name key -> (voice_id, display name, category)
+    voice_meta: dict[str, tuple[str, str]] = {}  # voice_id -> (display name, category)
+    for name, vid, cat in _catalog_entries(voice_catalog):
+        voice_meta.setdefault(vid, (name, cat))
+        for key in (name.lower(), _short_voice_name(name)):
+            if key and key not in name_index:
+                name_index[key] = (vid, name, cat)
+    for name, vid in BUILTIN_PREMADE_VOICES:
+        builtin_label = f"{name.title()} (built-in)"
+        voice_meta.setdefault(vid, (builtin_label, "premade"))
+        name_index.setdefault(name, (vid, builtin_label, "premade"))
 
-    known_voices: dict[str, str] = {}
     fallback_pool: list[str] = [default_voice_id] + [
         vid for _, vid in BUILTIN_PREMADE_VOICES if vid != default_voice_id
     ]
-    next_pool_idx = 0
 
-    active_speaker: str | None = None
-    active_voice_id: str | None = None
+    def run_pass(
+        tagged: dict[str, str], reserved: set[str]
+    ) -> tuple[list[ScriptLine], dict[str, str]]:
+        """
+        One parse pass. `tagged` = speaker key -> first VOICE ID given for that speaker;
+        `reserved` = voices chosen anywhere in the script, which auto-picks must avoid.
+        """
+        lines: list[ScriptLine] = []
+        known: dict[str, tuple[str, str]] = {k: (v, "tag") for k, v in tagged.items()}
+        used_ids: set[str] = set(tagged.values()) | reserved
+        first_tags: dict[str, str] = {}
+        active: tuple[str, str, str] | None = None  # (speaker, voice_id, source)
 
-    def resolve_voice_for_speaker(speaker: str) -> str:
-        nonlocal next_pool_idx
-        key = speaker.strip().lower()
-        if key in known_voices:
-            return known_voices[key]
-        if key in catalog_lookup:
-            vid = catalog_lookup[key]
-            known_voices[key] = vid
-            return vid
-        # Try partial prefix match against catalog (e.g., "jack" matching "jack john")
-        for cat_name, cat_vid in catalog_lookup.items():
-            if cat_name.startswith(key + " ") or key.startswith(cat_name + " "):
-                known_voices[key] = cat_vid
-                return cat_vid
-        # Assign next distinct premade voice so multiple custom character names sound different
-        vid = fallback_pool[next_pool_idx % len(fallback_pool)]
-        next_pool_idx += 1
-        known_voices[key] = vid
-        return vid
+        def remember(speaker: str, vid: str, source: str) -> None:
+            key = speaker.strip().lower()
+            known[key] = (vid, source)
+            used_ids.add(vid)
+            if source == "tag":
+                first_tags.setdefault(key, vid)
 
-    for line_no, raw_line in enumerate(cleaned_text.splitlines(), start=1):
-        stripped = raw_line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
+        def resolve(speaker: str) -> tuple[str, str]:
+            key = speaker.strip().lower()
+            if key in known:
+                return known[key]
+            hit = name_index.get(key)
+            if hit is None:
+                # Partial match: "jack" <-> "jack john"
+                hit = next(
+                    (
+                        val
+                        for cand, val in name_index.items()
+                        if cand.startswith(key + " ") or key.startswith(cand + " ")
+                    ),
+                    None,
+                )
+            if hit is not None:
+                result = (hit[0], "name")
+            else:
+                free = [v for v in fallback_pool if v not in used_ids]
+                result = (free[0] if free else fallback_pool[len(known) % len(fallback_pool)], "auto")
+            remember(speaker, *result)
+            return result
 
-        # Remove optional markdown bold on leading speaker & list numbering ("1. Adam: ...")
-        work = LEADING_NUM_RE.sub("", stripped)
-        work = BOLD_PREFIX_RE.sub(r"\1 ", work).strip()
-
-        # 1. Standalone speaker alias definition ("@adam = ID" or "adam VOICE ID: ID")
-        alias_match = VOICE_ALIAS_RE.match(work)
-        if alias_match and " - " not in work and " — " not in work and "|" not in work:
-            spk = alias_match.group("speaker").strip()
-            vid = alias_match.group("voice_id").strip()
-            known_voices[spk.lower()] = vid
-            active_speaker = spk
-            active_voice_id = vid
-            continue
-
-        # 2. Standalone screenplay speaker header ("Adam:" or "[Adam]")
-        hdr_match = SPEAKER_HEADER_RE.match(work)
-        if hdr_match:
-            spk = (hdr_match.group("b_spk") or hdr_match.group("c_spk") or "").strip()
-            if spk:
-                active_speaker = spk
-                active_voice_id = resolve_voice_for_speaker(spk)
+        for line_no, raw_line in enumerate(cleaned_text.splitlines(), start=1):
+            # Collapse runs of whitespace: harmless for speech, and keeps every regex below linear
+            stripped = re.sub(r"\s+", " ", raw_line).strip()
+            if not stripped or stripped.startswith("#"):
                 continue
 
-        # 3. Extract any explicit "VOICE ID: <id>" tag anywhere on the line
-        explicit_voice_id: str | None = None
-        vid_match = EXPLICIT_VOICE_ID_RE.search(work)
-        if vid_match:
-            explicit_voice_id = vid_match.group("voice_id").strip()
-            before = work[: vid_match.start()].rstrip(" \t-|–—,")
-            after_raw = work[vid_match.end() :].lstrip()
-            if after_raw.startswith(":"):
-                after = after_raw[1:].lstrip()
-                work = f"{before}: {after}".strip() if (before and after) else (before or after)
-            else:
-                after = after_raw.lstrip(" \t-|–—:,")
-                work = f"{before} {after}".strip() if (before and after) else (before or after)
+            # Remove optional markdown bold on leading speaker & list numbering ("1. Adam: ...")
+            work = LEADING_NUM_RE.sub("", stripped)
+            work = BOLD_PREFIX_RE.sub(r"\1 ", work).strip()
 
-        speaker: str | None = None
-        text: str = work
+            # 1. Standalone speaker alias definition ("@adam = ID" or "adam VOICE ID: ID")
+            alias_match = VOICE_ALIAS_RE.match(work)
+            if alias_match and " - " not in work and " — " not in work and "|" not in work:
+                spk = alias_match.group("speaker").strip()
+                vid = alias_match.group("voice_id").strip()
+                remember(spk, vid, "tag")
+                active = (spk, vid, "tag")
+                continue
 
-        # 4. Try pipe-separated formats ("dialogue | speaker | voice_id" or "speaker | dialogue")
-        if "|" in work:
-            parts = [p.strip() for p in work.split("|") if p.strip()]
-            if len(parts) >= 2:
-                # Check if last part is a raw voice ID
-                if not explicit_voice_id and _looks_like_voice_id(parts[-1]):
-                    explicit_voice_id = parts.pop()
+            # 2. Standalone screenplay speaker header ("Adam:" or "[Adam]")
+            hdr_match = SPEAKER_HEADER_RE.match(work)
+            if hdr_match:
+                spk = (hdr_match.group("b_spk") or hdr_match.group("c_spk") or "").strip()
+                if spk:
+                    vid, src = resolve(spk)
+                    active = (spk, vid, src)
+                    continue
+
+            # 3. Extract any explicit "VOICE ID: <id>" tag anywhere on the line
+            explicit_voice_id: str | None = None
+            vid_match = EXPLICIT_VOICE_ID_RE.search(work)
+            if vid_match:
+                explicit_voice_id = vid_match.group("voice_id").strip()
+                before = work[: vid_match.start()].rstrip(" \t-|–—,")
+                after_raw = work[vid_match.end() :].lstrip()
+                if after_raw.startswith(":"):
+                    after = after_raw[1:].lstrip()
+                    work = f"{before}: {after}".strip() if (before and after) else (before or after)
+                else:
+                    after = after_raw.lstrip(" \t-|–—:,")
+                    work = f"{before} {after}".strip() if (before and after) else (before or after)
+
+            speaker: str | None = None
+            text: str = work
+
+            # 4. Try pipe-separated formats ("dialogue | speaker | voice_id" or "speaker | dialogue")
+            if "|" in work:
+                parts = [p.strip() for p in work.split("|") if p.strip()]
                 if len(parts) >= 2:
-                    if _looks_like_speaker_name(parts[0]) and not _looks_like_speaker_name(parts[-1]):
-                        speaker = parts[0]
-                        text = " | ".join(parts[1:])
-                    elif _looks_like_speaker_name(parts[-1]):
-                        speaker = parts[-1]
-                        text = " | ".join(parts[:-1])
-                    else:
-                        text = " ".join(parts)
-                elif len(parts) == 1:
-                    text = parts[0]
+                    # Check if last part is a raw voice ID
+                    if not explicit_voice_id and _looks_like_voice_id(parts[-1]):
+                        explicit_voice_id = parts.pop()
+                    if len(parts) >= 2:
+                        if _looks_like_speaker_name(parts[0]) and not _looks_like_speaker_name(parts[-1]):
+                            speaker = parts[0]
+                            text = " | ".join(parts[1:])
+                        elif _looks_like_speaker_name(parts[-1]):
+                            speaker = parts[-1]
+                            text = " | ".join(parts[:-1])
+                        else:
+                            text = " ".join(parts)
+                    elif len(parts) == 1:
+                        text = parts[0]
 
-        # 5. Try suffix dash ("dialogue - speaker" or "dialogue - <raw_voice_id>")
-        if speaker is None:
-            dash_match = SUFFIX_DASH_RE.match(text)
-            if dash_match:
-                cand_text = dash_match.group("text").strip()
-                cand_right = dash_match.group("speaker").strip()
-                if not explicit_voice_id and _looks_like_voice_id(cand_right):
-                    explicit_voice_id = cand_right
-                    text = cand_text
-                elif _looks_like_speaker_name(cand_right):
-                    speaker = cand_right
-                    text = cand_text
-
-        # 6. Try prefix colon ("adam: hello") or prefix bracket ("[adam] hello")
-        if speaker is None:
-            colon_match = PREFIX_COLON_RE.match(text)
-            if colon_match:
-                cand_spk = colon_match.group("speaker").strip()
-                cand_text = colon_match.group("text").strip()
-                if not cand_text.startswith("//") and (
-                    _looks_like_speaker_name(cand_spk) or _looks_like_voice_id(cand_spk)
-                ):
-                    if not explicit_voice_id and _looks_like_voice_id(cand_spk):
-                        explicit_voice_id = cand_spk
+            # 5. Try suffix dash ("dialogue - speaker" or "dialogue - <raw_voice_id>")
+            if speaker is None:
+                dash_match = SUFFIX_DASH_RE.match(text)
+                if dash_match:
+                    cand_text = dash_match.group("text").strip()
+                    cand_right = dash_match.group("speaker").strip()
+                    if not explicit_voice_id and _looks_like_voice_id(cand_right):
+                        explicit_voice_id = cand_right
                         text = cand_text
-                    else:
+                    elif _looks_like_speaker_name(cand_right):
+                        speaker = cand_right
+                        text = cand_text
+
+            # 6. Try prefix colon ("adam: hello") or prefix bracket ("[adam] hello")
+            if speaker is None:
+                colon_match = PREFIX_COLON_RE.match(text)
+                if colon_match:
+                    cand_spk = colon_match.group("speaker").strip()
+                    cand_text = colon_match.group("text").strip()
+                    if not cand_text.startswith("//") and (
+                        _looks_like_speaker_name(cand_spk) or _looks_like_voice_id(cand_spk)
+                    ):
+                        if not explicit_voice_id and _looks_like_voice_id(cand_spk):
+                            explicit_voice_id = cand_spk
+                            text = cand_text
+                        else:
+                            speaker = cand_spk
+                            text = cand_text
+
+            if speaker is None:
+                br_match = PREFIX_BRACKET_RE.match(text)
+                if br_match:
+                    cand_spk = br_match.group("speaker").strip()
+                    cand_text = br_match.group("text").strip()
+                    if _looks_like_speaker_name(cand_spk) and cand_text:
                         speaker = cand_spk
                         text = cand_text
 
-        if speaker is None:
-            br_match = PREFIX_BRACKET_RE.match(text)
-            if br_match:
-                cand_spk = br_match.group("speaker").strip()
-                cand_text = br_match.group("text").strip()
-                if _looks_like_speaker_name(cand_spk) and cand_text:
-                    speaker = cand_spk
-                    text = cand_text
+            # 7. Try trailing parenthetical speaker ("hello world (adam)")
+            if speaker is None:
+                paren_match = SUFFIX_PAREN_RE.match(text)
+                if paren_match:
+                    cand_spk = paren_match.group("speaker").strip()
+                    cand_text = paren_match.group("text").strip()
+                    if not explicit_voice_id and _looks_like_voice_id(cand_spk):
+                        explicit_voice_id = cand_spk
+                        text = cand_text
+                    elif cand_spk.lower() in known or cand_spk.lower() in name_index:
+                        speaker = cand_spk
+                        text = cand_text
 
-        # 7. Try trailing parenthetical speaker ("hello world (adam)")
-        if speaker is None:
-            paren_match = SUFFIX_PAREN_RE.match(text)
-            if paren_match:
-                cand_spk = paren_match.group("speaker").strip()
-                cand_text = paren_match.group("text").strip()
-                if not explicit_voice_id and _looks_like_voice_id(cand_spk):
-                    explicit_voice_id = cand_spk
-                    text = cand_text
-                elif cand_spk.lower() in known_voices or cand_spk.lower() in catalog_lookup:
-                    speaker = cand_spk
-                    text = cand_text
+            # Clean stray trailing separators/quotes on dialogue text
+            text = text.strip().strip("-–—|").strip()
+            if not text:
+                continue
 
-        # Clean stray trailing separators/quotes on dialogue text
-        text = text.strip().strip("-–—|").strip()
-        if not text:
-            continue
+            # 8. Resolve final speaker + voice_id (NEVER fails on plain text!)
+            if explicit_voice_id:
+                voice_id, source = explicit_voice_id, "tag"
+                if not speaker:
+                    # Reverse-lookup friendly speaker name if voice_id is known
+                    speaker = next((s for s, (v, _) in known.items() if v == voice_id), voice_id[:8])
+                remember(speaker, voice_id, source)
+            elif speaker:
+                voice_id, source = resolve(speaker)
+            elif active:
+                speaker, voice_id, source = active
+            else:
+                speaker, voice_id, source = default_speaker, default_voice_id, "default"
+                used_ids.add(voice_id)
 
-        # 8. Resolve final speaker + voice_id (NEVER fails on plain text!)
-        if explicit_voice_id:
-            voice_id = explicit_voice_id
-            if not speaker:
-                # Reverse-lookup friendly speaker name if voice_id is known
-                speaker = next(
-                    (s for s, v in known_voices.items() if v == voice_id),
-                    voice_id[:8],
+            active = (speaker, voice_id, source)
+            v_name, v_cat = voice_meta.get(voice_id, (None, None))
+            lines.append(
+                ScriptLine(
+                    line_number=line_no,
+                    text=text,
+                    speaker=speaker,
+                    voice_id=voice_id,
+                    voice_source=source,
+                    voice_name=v_name,
+                    voice_category=v_cat,
                 )
-            known_voices[speaker.lower()] = voice_id
-        elif speaker:
-            voice_id = resolve_voice_for_speaker(speaker)
-        elif active_speaker and active_voice_id:
-            speaker = active_speaker
-            voice_id = active_voice_id
-        else:
-            speaker = default_speaker
-            voice_id = default_voice_id
-
-        active_speaker = speaker
-        active_voice_id = voice_id
-
-        lines.append(
-            ScriptLine(
-                line_number=line_no,
-                text=text,
-                speaker=speaker,
-                voice_id=voice_id,
             )
-        )
+
+        return lines, first_tags
+
+    lines, tags = run_pass({}, set())
+    if tags or any(l.voice_source == "auto" for l in lines):
+        # Second pass, so a speaker's VOICE ID also covers their lines ABOVE the tagged one,
+        # and an auto-picked voice can't be one that another speaker gets further down.
+        chosen = {l.voice_id for l in lines if l.voice_source != "auto"}
+        lines, _ = run_pass(tags, chosen)
 
     if not lines:
         raise ValueError(f"No dialogue lines found in {source_name}.")
@@ -362,7 +481,79 @@ def parse_script_text(
     return lines
 
 
-def parse_script_file(script_path: Path) -> list[ScriptLine]:
+def summarize_voices(
+    lines: list[ScriptLine],
+    voice_catalog: object = None,
+) -> tuple[list[dict[str, object]], list[str]]:
+    """
+    One entry per speaker and voice (script order) saying which voice it got and why, plus
+    plain-English warnings for anything that would otherwise happen silently: auto-picked
+    voices, names that match several of your voices, voices missing from the account, and
+    different speakers sharing one voice. Pass the account's voice catalog to check those.
+    """
+    entries = _catalog_entries(voice_catalog)
+    account_ids = {vid for _, vid, _ in entries} if entries else None
+
+    by_key: dict[tuple[str, str], dict[str, object]] = {}
+    for line in lines:
+        key = (line.speaker.strip().lower(), line.voice_id)
+        if key not in by_key:
+            by_key[key] = {
+                "speaker": line.speaker,
+                "voice_id": line.voice_id,
+                "source": line.voice_source,
+                "voice_name": line.voice_name,
+                "voice_category": line.voice_category,
+                "in_account": None if account_ids is None else line.voice_id in account_ids,
+                "lines": 0,
+            }
+        by_key[key]["lines"] = int(by_key[key]["lines"]) + 1  # type: ignore[arg-type]
+    voices = list(by_key.values())
+
+    warnings: list[str] = []
+    for v in voices:
+        spk = v["speaker"]
+        label = v["voice_name"] or v["voice_id"]
+        if v["source"] == "auto":
+            warnings.append(
+                f"\"{spk}\" doesn't match any voice name, so it was given {label}. "
+                f"Add \"VOICE ID: <id>\" to that speaker's line to choose the voice yourself."
+            )
+        elif v["source"] == "name":
+            name_key = str(spk).strip().lower()
+            others = [
+                n for n, vid, cat in entries
+                if cat != "premade" and vid != v["voice_id"] and name_key in (n.lower(), _short_voice_name(n))
+            ]
+            if others:
+                warnings.append(
+                    f"\"{spk}\" also matches {', '.join(others)}; using {label}. "
+                    f"Add \"VOICE ID: <id>\" to pick a different one."
+                )
+            elif account_ids is None and v["voice_category"] == "premade":
+                warnings.append(
+                    f"\"{spk}\" was matched by name to {label}, one of ElevenLabs' standard voices. "
+                    f"If you meant a voice from your own account, add its VOICE ID."
+                )
+        if v["in_account"] is False:
+            warnings.append(
+                f"\"{spk}\" uses voice {v['voice_id']}, which isn't in this ElevenLabs account's voices. "
+                f"Add it to My Voices first (Voice Library -> Add), or fix the ID."
+            )
+
+    speakers_by_voice: dict[str, list[str]] = {}
+    for v in voices:
+        names = speakers_by_voice.setdefault(str(v["voice_id"]), [])
+        if str(v["speaker"]).lower() not in (n.lower() for n in names):
+            names.append(str(v["speaker"]))
+    for vid, spks in speakers_by_voice.items():
+        if len(spks) > 1:
+            warnings.append(f"{' and '.join(spks)} all use the same voice ({vid}), so they will sound identical.")
+
+    return voices, warnings
+
+
+def parse_script_file(script_path: Path, voice_catalog: object = None) -> list[ScriptLine]:
     """Parse a .txt script file into ordered ScriptLine entries."""
     if not script_path.exists():
         raise FileNotFoundError(
@@ -371,7 +562,7 @@ def parse_script_file(script_path: Path) -> list[ScriptLine]:
         )
 
     raw_text = script_path.read_text(encoding="utf-8-sig")
-    return parse_script_text(raw_text, source_name=script_path.name)
+    return parse_script_text(raw_text, source_name=script_path.name, voice_catalog=voice_catalog)
 
 
 def ensure_ffmpeg() -> str:
@@ -412,7 +603,7 @@ def extract_api_error(exc: Exception) -> tuple[int | None, str, str | None]:
         detail = body.get("detail")
         if isinstance(detail, dict):
             msg = str(detail.get("message") or exc)
-            code = detail.get("code")
+            code = detail.get("code") or detail.get("status")
             return status_code, msg, str(code) if code else None
         if isinstance(detail, str):
             return status_code, detail, None
@@ -443,6 +634,56 @@ def list_account_voices(client: ElevenLabs) -> int:
     return 0
 
 
+def model_max_chars(model_id: str) -> int:
+    """Longest text ElevenLabs accepts in one request for this model."""
+    limit = MODEL_MAX_CHARS.get(model_id, UNKNOWN_MODEL_MAX_CHARS)
+    if uses_website_dialogue(model_id):
+        limit = min(limit, DIALOGUE_MAX_CHARS)
+    return limit
+
+
+def fetch_tts_models(client: ElevenLabs) -> list[dict[str, object]]:
+    """Text-to-speech models the account can use, in the order ElevenLabs lists them."""
+    models: list[dict[str, object]] = []
+    for m in client.models.list():
+        if not getattr(m, "can_do_text_to_speech", False):
+            continue
+        model_id = str(m.model_id)
+        max_chars = getattr(m, "maximum_text_length_per_request", None) or model_max_chars(model_id)
+        if uses_website_dialogue(model_id):
+            max_chars = min(max_chars, DIALOGUE_MAX_CHARS)
+        models.append(
+            {
+                "model_id": model_id,
+                "name": getattr(m, "name", None) or model_id,
+                "max_chars": max_chars,
+                "native_speed": model_id in NATIVE_SPEED_MODELS,
+                "website_dialogue": uses_website_dialogue(model_id),
+            }
+        )
+    return models
+
+
+def list_tts_models(client: ElevenLabs) -> int:
+    """Print the text-to-speech models on the configured ElevenLabs account."""
+    try:
+        models = fetch_tts_models(client)
+    except Exception as exc:  # noqa: BLE001
+        _, msg, _ = extract_api_error(exc)
+        print(f"ERROR fetching models: {msg}")
+        return 1
+
+    print("=" * 78)
+    print("  Text-to-Speech Models on Your ElevenLabs Account")
+    print("=" * 78)
+    for m in models:
+        how = "after or native" if m["native_speed"] else "after only"
+        print(f"  {m['model_id']:<26} | {str(m['name'])[:24]:<24} | max {m['max_chars']:>6} chars | speed-up: {how}")
+    print("=" * 78)
+    print("Use with --model <model_id>. Pick the same model you use on the ElevenLabs website.")
+    return 0
+
+
 TRAILING_CONTINUATION_WORDS = {
     "a", "an", "the", "to", "of", "in", "on", "at", "for", "with", "from", "by",
     "and", "or", "but", "so", "if", "that", "this", "these", "those", "most",
@@ -451,30 +692,31 @@ TRAILING_CONTINUATION_WORDS = {
 }
 
 
-def merge_consecutive_speaker_lines(lines: list[ScriptLine]) -> list[ScriptLine]:
+def merge_consecutive_speaker_lines(
+    lines: list[ScriptLine],
+    max_chars: int = MAX_MERGED_CHARS,
+) -> list[ScriptLine]:
     """
     Merge consecutive lines from the same voice_id into one natural spoken block.
     Prevents ElevenLabs from resetting pitch/energy and adding unnatural period drops
-    between consecutive fragments of the same speaker.
+    between consecutive fragments of the same speaker. A block never grows past
+    max_chars, so a long single-voice script can't turn into one giant request.
     """
     if not lines:
         return []
 
     merged: list[ScriptLine] = []
     for item in lines:
-        if not merged or merged[-1].voice_id != item.voice_id:
-            merged.append(
-                ScriptLine(
-                    line_number=item.line_number,
-                    text=item.text.strip(),
-                    speaker=item.speaker,
-                    voice_id=item.voice_id,
-                )
-            )
+        next_text = item.text.strip()
+        if (
+            not merged
+            or merged[-1].voice_id != item.voice_id
+            or len(merged[-1].text) + 2 + len(next_text) > max_chars
+        ):
+            merged.append(replace(item, text=next_text))
             continue
 
         prev_text = merged[-1].text.rstrip()
-        next_text = item.text.lstrip()
         if not prev_text:
             merged[-1].text = next_text
             continue
@@ -495,52 +737,129 @@ def merge_consecutive_speaker_lines(lines: list[ScriptLine]) -> list[ScriptLine]
     return merged
 
 
-def split_speed_factors(speed: float) -> tuple[float, float]:
+def split_speed_factors(
+    speed: float,
+    mode: str = DEFAULT_SPEED_MODE,
+    model_id: str | None = None,
+) -> tuple[float, float]:
     """
-    Use ElevenLabs native voice_settings.speed (0.7..1.2) first for artifact-free speed,
-    and only apply FFmpeg time-stretching for any speed outside ElevenLabs' native range.
+    Split the requested speed into (ElevenLabs speed, FFmpeg speed-up after generation).
+      "after":  ElevenLabs speaks at 1.0 (sounds exactly like the website); FFmpeg does it all.
+      "native": ElevenLabs' own speed setting (0.7..1.2) first; FFmpeg only for the remainder.
+    Models that don't take a speed setting always use "after".
     """
     if not math.isfinite(speed) or speed <= 0:
         raise ValueError("Speed must be a finite number greater than 0.")
-    native_speed = max(0.7, min(1.2, speed))
+    if mode not in SPEED_MODES:
+        raise ValueError(f"Speed mode must be one of: {', '.join(SPEED_MODES)}.")
+    if mode == "after" or (model_id is not None and model_id not in NATIVE_SPEED_MODELS):
+        native_speed = 1.0
+    else:
+        native_speed = max(0.7, min(1.2, speed))
     post_speed = speed / native_speed
     if abs(post_speed - 1.0) < 1e-3:
         post_speed = 1.0
     return round(native_speed, 3), post_speed
 
 
-def get_voice_settings_for_speed(
-    client: ElevenLabs,
-    voice_id: str,
-    native_speed: float,
-    settings_cache: dict[str, VoiceSettings] | None = None,
-) -> VoiceSettings:
-    """Fetch a voice's saved ElevenLabs settings and apply native speaking speed."""
-    cache_key = f"{voice_id}:{native_speed:.3f}"
-    if settings_cache is not None and cache_key in settings_cache:
-        return settings_cache[cache_key]
+@dataclass
+class VoiceInfo:
+    voice_id: str
+    status: str  # "ok", "missing" (not in this account) or "unknown" (couldn't check)
+    name: str | None = None
+    category: str | None = None
+    settings: dict[str, object] | None = None
+    error: str | None = None
 
+
+class VoiceNotAvailableError(RuntimeError):
+    """A script voice isn't in the account. Raised before any credits are spent."""
+
+
+def fetch_voice_info(client: ElevenLabs, voice_id: str) -> VoiceInfo:
+    """Look up a voice's real name, category and saved settings (read-only, costs no credits)."""
     try:
-        base = client.voices.settings.get(voice_id=voice_id)
-        vs = VoiceSettings(
-            stability=base.stability if base.stability is not None else 0.5,
-            similarity_boost=base.similarity_boost if base.similarity_boost is not None else 0.75,
-            style=base.style if base.style is not None else 0.0,
-            use_speaker_boost=base.use_speaker_boost if base.use_speaker_boost is not None else True,
-            speed=native_speed,
-        )
-    except Exception:  # noqa: BLE001
-        vs = VoiceSettings(
-            stability=0.5,
-            similarity_boost=0.75,
-            style=0.0,
-            use_speaker_boost=True,
-            speed=native_speed,
-        )
+        voice = client.voices.get(voice_id=voice_id)
+    except Exception as exc:  # noqa: BLE001
+        status_code, msg, code = extract_api_error(exc)
+        not_found = status_code in (400, 404) and "not_found" in f"{code} {msg}".lower().replace(" ", "_")
+        return VoiceInfo(voice_id, "missing" if not_found else "unknown", error=msg)
+    raw_settings = getattr(voice, "settings", None)
+    settings = raw_settings.model_dump() if hasattr(raw_settings, "model_dump") else None
+    return VoiceInfo(
+        voice_id,
+        "ok",
+        name=getattr(voice, "name", None),
+        category=getattr(voice, "category", None),
+        settings=settings,
+    )
 
-    if settings_cache is not None:
-        settings_cache[cache_key] = vs
-    return vs
+
+def check_script_voices(client: ElevenLabs, lines: list[ScriptLine]) -> dict[str, VoiceInfo]:
+    """
+    Look up every voice the script uses BEFORE generating anything. Raises
+    VoiceNotAvailableError naming each speaker whose voice isn't in this account,
+    instead of failing halfway through a paid run.
+    """
+    speakers_by_voice: dict[str, list[str]] = {}
+    for line in lines:
+        names = speakers_by_voice.setdefault(line.voice_id, [])
+        if line.speaker not in names:
+            names.append(line.speaker)
+
+    infos = {vid: fetch_voice_info(client, vid) for vid in speakers_by_voice}
+    missing = [info for info in infos.values() if info.status == "missing"]
+    if missing:
+        details = "\n".join(
+            f"  - {', '.join(speakers_by_voice[i.voice_id])}: voice {i.voice_id} isn't in this ElevenLabs account"
+            for i in missing
+        )
+        raise VoiceNotAvailableError(
+            "Stopped before generating anything - some voices can't be used with this API key:\n"
+            f"{details}\n"
+            "  -> Use the API key of the ElevenLabs account you make your voiceovers with, and make sure\n"
+            "     each voice is in that account's My Voices (Voice Library -> Add to My Voices)."
+        )
+    return infos
+
+
+def build_voice_settings(
+    model_id: str,
+    saved_settings: dict[str, object] | None,
+    native_speed: float,
+) -> VoiceSettings | None:
+    """
+    Settings to send with each request. At normal speed we send NONE, so ElevenLabs uses the
+    voice's own saved settings - exactly what the website does. Only when ElevenLabs' speed
+    setting is used do we send the saved settings plus the speed (only fields the model takes).
+    """
+    if abs(native_speed - 1.0) < 1e-3:
+        return None
+    saved = saved_settings or {}
+
+    def pick(key: str, default: object) -> object:
+        value = saved.get(key)
+        return default if value is None else value
+
+    kwargs: dict[str, object] = {
+        "stability": pick("stability", 0.5),
+        "similarity_boost": pick("similarity_boost", 0.75),
+        "speed": native_speed,
+    }
+    if model_id in STYLE_MODELS:
+        kwargs["style"] = pick("style", 0.0)
+    if model_id in SPEAKER_BOOST_MODELS:
+        kwargs["use_speaker_boost"] = pick("use_speaker_boost", True)
+    return VoiceSettings(**kwargs)
+
+
+def settings_fingerprint(saved_settings: dict[str, object] | None) -> str:
+    """Stable cache-key part: editing a voice's settings on the website invalidates old takes."""
+    if not saved_settings:
+        return "saved:unknown"
+    return "saved:" + ",".join(
+        f"{k}={saved_settings[k]}" for k in sorted(saved_settings) if saved_settings[k] is not None
+    )
 
 
 def generate_line_audio(
@@ -554,14 +873,31 @@ def generate_line_audio(
     native_speed: float = 1.0,
     voice_settings: VoiceSettings | None = None,
     max_retries: int = 3,
+    settings_key: str = "",
 ) -> tuple[bytes, bool]:
     """Generate MP3 audio bytes for one line via ElevenLabs (with local caching)."""
+    dialogue = uses_website_dialogue(model_id)
+    if dialogue or model_id not in CONTEXT_TEXT_MODELS:
+        # The website makes each line on its own; newer models (v3/v4) also don't document
+        # previous/next-line context over TTS, so never send it for them
+        previous_text = next_text = None
+    if dialogue:
+        voice_settings = None  # Dialogue uses its own settings, the same ones as the website
+
+    sent_settings = voice_settings.model_dump(exclude_none=True) if voice_settings is not None else None
+    if dialogue:
+        settings_part = "dialogue:" + json.dumps(WEBSITE_DIALOGUE_SETTINGS, sort_keys=True)
+    elif sent_settings:
+        settings_part = json.dumps(sent_settings, sort_keys=True)
+    else:
+        settings_part = settings_key
     cache_key_payload = "|".join(
         [
             line.voice_id,
             model_id,
             DEFAULT_OUTPUT_FORMAT,
             f"spd={native_speed:.3f}",
+            settings_part,
             line.text,
             previous_text or "",
             next_text or "",
@@ -571,7 +907,10 @@ def generate_line_audio(
     cache_file = cache_dir / f"{cache_hash}.mp3"
 
     if use_cache and cache_file.exists() and cache_file.stat().st_size > 0:
-        return cache_file.read_bytes(), True
+        try:
+            return cache_file.read_bytes(), True
+        except OSError:
+            pass  # Cache file vanished or is locked: just generate it again
 
     kwargs: dict[str, object] = {
         "voice_id": line.voice_id,
@@ -581,24 +920,30 @@ def generate_line_audio(
     }
     if voice_settings is not None:
         kwargs["voice_settings"] = voice_settings
-    elif abs(native_speed - 1.0) >= 1e-3:
-        kwargs["voice_settings"] = get_voice_settings_for_speed(client, line.voice_id, native_speed)
     if previous_text:
         kwargs["previous_text"] = previous_text
     if next_text:
         kwargs["next_text"] = next_text
 
+    audio_bytes: bytes | None = None
     last_err: Exception | None = None
     for attempt in range(1, max_retries + 1):
         try:
-            audio_stream = client.text_to_speech.convert(**kwargs)
+            if dialogue:
+                audio_stream = client.text_to_dialogue.convert(
+                    inputs=[DialogueInput(text=line.text, voice_id=line.voice_id)],
+                    model_id=model_id,
+                    settings=ToDialogueSettingsResponseModel(**WEBSITE_DIALOGUE_SETTINGS),
+                    output_format=DEFAULT_OUTPUT_FORMAT,
+                )
+            else:
+                audio_stream = client.text_to_speech.convert(**kwargs)
             audio_bytes = b"".join(chunk for chunk in audio_stream if chunk)
             if not audio_bytes:
                 raise RuntimeError("ElevenLabs returned an empty audio stream.")
-            cache_dir.mkdir(parents=True, exist_ok=True)
-            cache_file.write_bytes(audio_bytes)
-            return audio_bytes, False
+            break
         except Exception as exc:  # noqa: BLE001
+            audio_bytes = None
             last_err = exc
             status_code, clean_msg, err_code = extract_api_error(exc)
 
@@ -607,18 +952,17 @@ def generate_line_audio(
                 hint = ""
                 if status_code == 402 or err_code == "paid_plan_required":
                     hint = (
-                        "\n  -> This Voice ID is a Voice Library / Professional voice, which "
-                        "ElevenLabs restricts to paid plans via API."
-                        "\n  -> Run `python generate_voiceover.py --list-voices` to see "
-                        "free 'premade' Voice IDs on your account, or upgrade your plan."
+                        "\n  -> This is a Voice Library / professional voice. ElevenLabs only allows "
+                        "those over the API on paid plans."
+                        "\n  -> Use the API key of your paid ElevenLabs account, or pick a built-in voice."
                     )
                 elif status_code == 401:
-                    hint = "\n  -> Check that ELEVENLABS_API_KEY in .env is valid."
-                elif status_code == 404:
                     hint = (
-                        "\n  -> Check that the VOICE ID exists and is added to your account "
-                        "(`--list-voices`)."
+                        "\n  -> Check your ElevenLabs API key "
+                        "(web app: the key button; CLI: ELEVENLABS_API_KEY in .env)."
                     )
+                elif status_code == 404 or "not_found" in str(err_code or ""):
+                    hint = "\n  -> That voice isn't in this account. Add it to My Voices, or fix the VOICE ID."
                 raise RuntimeError(
                     f"ElevenLabs API error (HTTP {status_code}) for '{line.speaker}' "
                     f"({line.voice_id}): {clean_msg}{hint}"
@@ -632,11 +976,23 @@ def generate_line_audio(
                 )
                 time.sleep(wait_s)
 
-    _, clean_msg, _ = extract_api_error(last_err) if last_err else (None, "Unknown error", None)
-    raise RuntimeError(
-        f"Failed to generate audio for line {line.line_number} "
-        f"({line.speaker} / {line.voice_id}): {clean_msg}"
-    ) from last_err
+    if audio_bytes is None:
+        _, clean_msg, _ = extract_api_error(last_err) if last_err else (None, "Unknown error", None)
+        raise RuntimeError(
+            f"Failed to generate audio for line {line.line_number} "
+            f"({line.speaker} / {line.voice_id}): {clean_msg}"
+        ) from last_err
+
+    # Cache only after success and outside the retry loop: a disk problem must never
+    # trigger a second (billed) generation. Write-then-rename so readers never see half a file.
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        tmp_file = cache_file.with_name(f"{cache_file.stem}.{uuid.uuid4().hex[:8]}.tmp")
+        tmp_file.write_bytes(audio_bytes)
+        os.replace(tmp_file, cache_file)
+    except OSError:
+        pass
+    return audio_bytes, False
 
 
 def decode_and_speedup(
@@ -1107,9 +1463,19 @@ def parse_args() -> argparse.Namespace:
         help=f"Playback speed multiplier for all voices (default: {DEFAULT_SPEED})",
     )
     parser.add_argument(
+        "--speed-mode",
+        choices=SPEED_MODES,
+        default=DEFAULT_SPEED_MODE,
+        help=(
+            "How to speed up: 'after' = ElevenLabs reads at normal speed with each voice's own "
+            "settings (like the website), then FFmpeg speeds it up; 'native' = ElevenLabs' own "
+            f"speed setting, max 1.2x (default: {DEFAULT_SPEED_MODE})"
+        ),
+    )
+    parser.add_argument(
         "--model",
         default=DEFAULT_MODEL_ID,
-        help=f"ElevenLabs model ID (default: {DEFAULT_MODEL_ID})",
+        help=f"ElevenLabs model ID, see --list-models (default: {DEFAULT_MODEL_ID})",
     )
     parser.add_argument(
         "--silence-db",
@@ -1166,6 +1532,17 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="List all Voice IDs available on your ElevenLabs account and exit",
     )
+    parser.add_argument(
+        "--list-models",
+        action="store_true",
+        help="List the text-to-speech models on your ElevenLabs account and exit",
+    )
+    parser.add_argument(
+        "-y",
+        "--yes",
+        action="store_true",
+        help="Don't ask before using voices that were picked automatically for unmatched speakers",
+    )
     return parser.parse_args()
 
 
@@ -1183,8 +1560,11 @@ def main() -> int:
         print("  ELEVENLABS_API_KEY=sk_your_key_here")
         return 1
 
+    client = ElevenLabs(api_key=api_key, timeout=45.0)
     if args.list_voices:
-        return list_account_voices(ElevenLabs(api_key=api_key))
+        return list_account_voices(client)
+    if args.list_models:
+        return list_tts_models(client)
 
     script_path = Path(args.script)
     if not script_path.is_absolute():
@@ -1201,41 +1581,100 @@ def main() -> int:
     cache_dir = base_dir / ".cache" / "audio"
 
     print("=" * 64)
-    print("  ElevenLabs Multi-Voice Generator (1.2x Speed | Zero Pauses)")
+    print(f"  ElevenLabs Multi-Voice Generator ({args.speed:g}x Speed | Zero Pauses)")
     print("=" * 64)
+
+    # Your account's voices, so a speaker name like "adam" matches YOUR Adam (read-only, no credits)
+    voice_catalog: list[dict[str, object]] | None
+    try:
+        voice_catalog = [
+            {"name": v.name, "voice_id": v.voice_id, "category": getattr(v, "category", None)}
+            for v in client.voices.get_all().voices
+            if v.name and v.voice_id
+        ]
+    except Exception as exc:  # noqa: BLE001
+        _, msg, _ = extract_api_error(exc)
+        print(f"Note: couldn't load your account's voices ({msg}).")
+        print("      Speaker names will only match ElevenLabs' standard voices; VOICE ID tags still work.")
+        voice_catalog = None
 
     try:
         ffmpeg_path = ensure_ffmpeg()
-        parsed_lines = parse_script_file(script_path)
+        parsed_lines = parse_script_file(script_path, voice_catalog)
         lines = parsed_lines if args.no_merge else merge_consecutive_speaker_lines(parsed_lines)
-        native_speed, post_speed = split_speed_factors(args.speed)
+        native_speed, post_speed = split_speed_factors(args.speed, args.speed_mode, args.model)
+        limit = model_max_chars(args.model)
+        for item in lines:
+            if len(item.text) > limit:
+                raise ValueError(
+                    f"Line {item.line_number} ({item.speaker}) is {len(item.text):,} characters, but "
+                    f"{args.model} takes at most {limit:,} per request. Split it into shorter lines."
+                )
+        # Look up every voice before spending any credits
+        voice_infos = check_script_voices(client, lines)
     except Exception as exc:  # noqa: BLE001
         print(f"\nERROR: {exc}")
         return 1
 
-    unique_speakers = {}
-    for item in lines:
-        unique_speakers[item.speaker] = item.voice_id
+    for item in parsed_lines + lines:
+        info = voice_infos.get(item.voice_id)
+        if info is not None and info.name:
+            item.voice_name = info.name
+            item.voice_category = info.category
+    voices, warnings = summarize_voices(parsed_lines, voice_catalog)
 
     print(f"Script   : {script_path}")
     print(f"Lines    : {len(parsed_lines)} raw -> {len(lines)} spoken blocks")
+    print("Voices   :")
+    for v in voices:
+        name = v["voice_name"] or "(name unknown)"
+        cat = f" [{v['voice_category']}]" if v["voice_category"] else ""
+        how = {"tag": "VOICE ID", "name": "matched by name", "auto": "AUTO-PICKED", "default": "default voice"}
+        print(f"  {str(v['speaker']):<14} -> {name}{cat}  ({how.get(str(v['source']), v['source'])}, {v['voice_id']})")
     print(
-        "Voices   : "
-        + ", ".join(f"{spk} ({vid})" for spk, vid in unique_speakers.items())
+        f"Model    : {args.model}"
+        + (" (made like the ElevenLabs website: Dialogue, stability 0.5, similarity 1.0)"
+           if uses_website_dialogue(args.model) else "")
     )
-    print(f"Model    : {args.model}")
-    print(
-        f"Speed    : {args.speed}x (ElevenLabs native {native_speed:.2f}x"
-        + (f" + FFmpeg {post_speed:.2f}x)" if post_speed != 1.0 else ", zero time-stretch)")
-    )
+    if native_speed != 1.0:
+        how_fast = f"ElevenLabs speed {native_speed:.2f}x" + (
+            f" + FFmpeg {post_speed:.2f}x" if post_speed != 1.0 else ""
+        )
+    elif post_speed != 1.0:
+        how_fast = "ElevenLabs at normal speed " + (
+            "like the website" if uses_website_dialogue(args.model) else "with each voice's own settings"
+        ) + ", then FFmpeg"
+    else:
+        how_fast = "normal speed, " + (
+            "like the website" if uses_website_dialogue(args.model) else "each voice's own settings"
+        )
+    print(f"Speed    : {args.speed:g}x ({how_fast})")
     print(
         f"Cuts     : {args.silence_db:.0f}dB | pauses >= {args.min_silence_ms:.0f}ms "
         f"| speaker turn {args.speaker_gap_ms:.0f}ms"
     )
+    for w in warnings:
+        print(f"WARNING  : {w}")
     print("-" * 64)
 
-    client = ElevenLabs(api_key=api_key, timeout=45.0)
-    settings_cache: dict[str, VoiceSettings] = {}
+    # Never swap voices silently: guessed voices need a yes before credits are spent
+    if any(v["source"] == "auto" for v in voices) and not args.yes:
+        if sys.stdin is not None and sys.stdin.isatty():
+            answer = input("Some speakers got an auto-picked voice (see above). Generate anyway? [y/N] ")
+            if answer.strip().lower() not in ("y", "yes"):
+                print("Stopped. Add \"VOICE ID: <id>\" for those speakers in the script, then run again.")
+                return 1
+        else:
+            print("ERROR: some speakers got an auto-picked voice (see above).")
+            print("       Add \"VOICE ID: <id>\" for them in the script, or run again with --yes.")
+            return 1
+
+    # At normal ElevenLabs speed no settings are sent, so each voice uses its own saved
+    # settings - the same as generating it on the ElevenLabs website.
+    settings_by_voice = {
+        vid: build_voice_settings(args.model, info.settings, native_speed) for vid, info in voice_infos.items()
+    }
+    settings_key_by_voice = {vid: settings_fingerprint(info.settings) for vid, info in voice_infos.items()}
     raw_cleaned_clips: list[np.ndarray] = []
     clip_voice_ids: list[str] = []
     total_raw_secs = 0.0
@@ -1257,7 +1696,6 @@ def main() -> int:
         print(f"[{idx:02d}/{len(lines):02d}] {line.speaker:<10} | \"{preview}\"")
 
         try:
-            vs = get_voice_settings_for_speed(client, line.voice_id, native_speed, settings_cache)
             mp3_bytes, from_cache = generate_line_audio(
                 client=client,
                 line=line,
@@ -1267,7 +1705,8 @@ def main() -> int:
                 previous_text=prev_text,
                 next_text=next_text,
                 native_speed=native_speed,
-                voice_settings=vs,
+                voice_settings=settings_by_voice.get(line.voice_id),
+                settings_key=settings_key_by_voice.get(line.voice_id, ""),
             )
             sped_audio = decode_and_speedup(
                 mp3_bytes=mp3_bytes,
