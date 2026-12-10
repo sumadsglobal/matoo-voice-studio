@@ -1,0 +1,872 @@
+#!/usr/bin/env python3
+"""
+Multi-Voice ElevenLabs Script Generator with 1.2x Speedup & Flawless Silence Removal.
+
+Usage:
+    python generate_voiceover.py                     # Uses script.txt in this folder
+    python generate_voiceover.py my_script.txt       # Uses a custom .txt script
+    python generate_voiceover.py --speed 1.2         # Customize speed (default: 1.2x)
+    python generate_voiceover.py --no-cache          # Force fresh ElevenLabs generation
+
+Or simply double-click RUN.bat (or drag & drop any .txt file onto RUN.bat).
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+from dotenv import load_dotenv
+from elevenlabs.client import ElevenLabs
+
+# ---------------------------------------------------------------------------
+# Defaults (tuned for fast-paced Shorts / Reels / TikTok voiceovers)
+# ---------------------------------------------------------------------------
+DEFAULT_SCRIPT_FILE = "script.txt"
+DEFAULT_MODEL_ID = "eleven_multilingual_v2"
+DEFAULT_OUTPUT_FORMAT = "mp3_44100_128"
+DEFAULT_SPEED = 1.2
+SAMPLE_RATE = 44100
+
+# Silence removal defaults (sample-accurate dual-threshold DSP)
+DEFAULT_SILENCE_DB = -36.0       # Speech detection ceiling in dBFS
+DEFAULT_MIN_SILENCE_MS = 95.0    # Gaps >= this are cut; shorter stop-consonant gaps are kept
+DEFAULT_LINE_GAP_MS = 0.0        # 0ms = no pauses between lines
+DEFAULT_CROSSFADE_MS = 8.0       # Click-free cosine crossfade at every cut & join
+DEFAULT_TARGET_RMS_DB = -16.0    # Consistent punchy loudness across all speakers
+
+
+@dataclass
+class ScriptLine:
+    line_number: int
+    text: str
+    speaker: str
+    voice_id: str
+
+
+# Regex 1: Full line with VOICE ID
+# Example: "hey, whos the ugliest person in your house - adam VOICE ID: QAmlwgbPtjxpk7u98Qs9"
+LINE_WITH_VOICE_ID_RE = re.compile(
+    r"^(?P<text>.+?)\s+-\s+(?:(?P<speaker>[^:\r\n-]+?)\s+)?VOICE\s*ID\s*[:=-]\s*(?P<voice_id>[A-Za-z0-9_-]+)\s*$",
+    re.IGNORECASE,
+)
+
+# Regex 2: Optional standalone voice alias line (e.g. "@adam = QAmlwgbPtjxpk7u98Qs9" or "adam VOICE ID: ...")
+VOICE_ALIAS_RE = re.compile(
+    r"^@?(?P<speaker>[A-Za-z0-9 _-]+?)\s*(?:VOICE\s*ID\s*[:=-]|=)\s*(?P<voice_id>[A-Za-z0-9_-]+)\s*$",
+    re.IGNORECASE,
+)
+
+# Regex 3: Shorthand line reusing a previously seen speaker name
+# Example: "this guy won the last challenge - adam"
+LINE_WITH_SPEAKER_ONLY_RE = re.compile(
+    r"^(?P<text>.+)\s+-\s+(?P<speaker>[A-Za-z0-9 _-]+?)\s*$"
+)
+
+
+def parse_script_text(raw_text: str, source_name: str = "script.txt") -> list[ScriptLine]:
+    """Parse raw script text into ordered ScriptLine entries."""
+    # Strip optional UTF-8 BOM if present
+    cleaned_text = raw_text.lstrip("\ufeff")
+    lines: list[ScriptLine] = []
+    known_voices: dict[str, str] = {}
+
+    for line_no, raw_line in enumerate(cleaned_text.splitlines(), start=1):
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+
+        # 1. Try full "<dialogue> - <speaker> VOICE ID: <id>" format
+        match = LINE_WITH_VOICE_ID_RE.match(stripped)
+        if match:
+            text = match.group("text").strip()
+            voice_id = match.group("voice_id").strip()
+            speaker = (match.group("speaker") or voice_id[:8]).strip()
+            if speaker:
+                known_voices[speaker.lower()] = voice_id
+            lines.append(
+                ScriptLine(
+                    line_number=line_no,
+                    text=text,
+                    speaker=speaker,
+                    voice_id=voice_id,
+                )
+            )
+            continue
+
+        # 2. Try standalone speaker alias definition ("@adam = QAmlwgbPtjxpk7u98Qs9")
+        alias_match = VOICE_ALIAS_RE.match(stripped)
+        if alias_match and " - " not in stripped:
+            speaker = alias_match.group("speaker").strip()
+            voice_id = alias_match.group("voice_id").strip()
+            known_voices[speaker.lower()] = voice_id
+            continue
+
+        # 3. Try shorthand "<dialogue> - <known speaker>"
+        short_match = LINE_WITH_SPEAKER_ONLY_RE.match(stripped)
+        if short_match:
+            text = short_match.group("text").strip()
+            speaker = short_match.group("speaker").strip()
+            voice_id = known_voices.get(speaker.lower())
+            if voice_id:
+                lines.append(
+                    ScriptLine(
+                        line_number=line_no,
+                        text=text,
+                        speaker=speaker,
+                        voice_id=voice_id,
+                    )
+                )
+                continue
+
+        raise ValueError(
+            f"Could not parse line {line_no} in {source_name}:\n"
+            f"  {stripped}\n\n"
+            f"Expected format:\n"
+            f"  your dialogue text here - speaker name VOICE ID: YourVoiceIdHere"
+        )
+
+    if not lines:
+        raise ValueError(f"No dialogue lines found in {source_name}.")
+
+    return lines
+
+
+def parse_script_file(script_path: Path) -> list[ScriptLine]:
+    """Parse a .txt script file into ordered ScriptLine entries."""
+    if not script_path.exists():
+        raise FileNotFoundError(
+            f"Script file not found: {script_path}\n"
+            f"Put your dialogue lines in '{DEFAULT_SCRIPT_FILE}' or pass a .txt path."
+        )
+
+    raw_text = script_path.read_text(encoding="utf-8-sig")
+    return parse_script_text(raw_text, source_name=script_path.name)
+
+
+def ensure_ffmpeg() -> str:
+    """Verify ffmpeg is available on PATH and return its executable path."""
+    ffmpeg_path = shutil.which("ffmpeg")
+    if not ffmpeg_path:
+        raise RuntimeError(
+            "FFmpeg was not found on your system PATH.\n"
+            "Install FFmpeg (e.g. `winget install Gyan.FFmpeg`) and restart your terminal."
+        )
+    return ffmpeg_path
+
+
+def build_atempo_filter(speed: float) -> str:
+    """Build a safe chained FFmpeg atempo filter string for any positive speed factor."""
+    if not math.isfinite(speed) or speed <= 0:
+        raise ValueError("Speed must be a finite number greater than 0.")
+    if abs(speed - 1.0) < 1e-4:
+        return "anull"
+
+    factors: list[float] = []
+    remaining = speed
+    while remaining > 2.0:
+        factors.append(2.0)
+        remaining /= 2.0
+    while remaining < 0.5:
+        factors.append(0.5)
+        remaining /= 0.5
+    factors.append(remaining)
+    return ",".join(f"atempo={f:.6f}" for f in factors)
+
+
+def extract_api_error(exc: Exception) -> tuple[int | None, str, str | None]:
+    """Extract (status_code, clean_message, error_code) from ElevenLabs SDK exceptions."""
+    status_code = getattr(exc, "status_code", None)
+    body = getattr(exc, "body", None)
+    if isinstance(body, dict):
+        detail = body.get("detail")
+        if isinstance(detail, dict):
+            msg = str(detail.get("message") or exc)
+            code = detail.get("code")
+            return status_code, msg, str(code) if code else None
+        if isinstance(detail, str):
+            return status_code, detail, None
+    return status_code, str(exc), None
+
+
+def list_account_voices(client: ElevenLabs) -> int:
+    """Print all voices available on the configured ElevenLabs account."""
+    try:
+        voices = client.voices.get_all().voices
+    except Exception as exc:  # noqa: BLE001
+        _, msg, _ = extract_api_error(exc)
+        print(f"ERROR fetching voices: {msg}")
+        return 1
+
+    print("=" * 78)
+    print(f"  Available Voices on Your ElevenLabs Account ({len(voices)} total)")
+    print("=" * 78)
+    print(f"  {'NAME':<38} | {'VOICE ID':<22} | CATEGORY")
+    print("-" * 78)
+    for v in voices:
+        name = (v.name or "Unnamed")[:38]
+        cat = getattr(v, "category", "unknown") or "unknown"
+        print(f"  {name:<38} | {v.voice_id:<22} | {cat}")
+    print("=" * 78)
+    print("Tip: 'premade' voices work on all plans (including Free).")
+    print("     'professional'/library voices require a paid ElevenLabs API plan.")
+    return 0
+
+
+def generate_line_audio(
+    client: ElevenLabs,
+    line: ScriptLine,
+    model_id: str,
+    cache_dir: Path,
+    use_cache: bool,
+    previous_text: str | None = None,
+    next_text: str | None = None,
+    max_retries: int = 3,
+) -> tuple[bytes, bool]:
+    """Generate MP3 audio bytes for one line via ElevenLabs (with local caching)."""
+    cache_key_payload = "|".join(
+        [
+            line.voice_id,
+            model_id,
+            DEFAULT_OUTPUT_FORMAT,
+            line.text,
+            previous_text or "",
+            next_text or "",
+        ]
+    )
+    cache_hash = hashlib.sha256(cache_key_payload.encode("utf-8")).hexdigest()[:16]
+    cache_file = cache_dir / f"{cache_hash}.mp3"
+
+    if use_cache and cache_file.exists() and cache_file.stat().st_size > 0:
+        return cache_file.read_bytes(), True
+
+    kwargs: dict[str, object] = {
+        "voice_id": line.voice_id,
+        "text": line.text,
+        "model_id": model_id,
+        "output_format": DEFAULT_OUTPUT_FORMAT,
+    }
+    if previous_text:
+        kwargs["previous_text"] = previous_text
+    if next_text:
+        kwargs["next_text"] = next_text
+
+    last_err: Exception | None = None
+    for attempt in range(1, max_retries + 1):
+        try:
+            audio_stream = client.text_to_speech.convert(**kwargs)
+            audio_bytes = b"".join(chunk for chunk in audio_stream if chunk)
+            if not audio_bytes:
+                raise RuntimeError("ElevenLabs returned an empty audio stream.")
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            cache_file.write_bytes(audio_bytes)
+            return audio_bytes, False
+        except Exception as exc:  # noqa: BLE001
+            last_err = exc
+            status_code, clean_msg, err_code = extract_api_error(exc)
+
+            # Fail fast on non-transient client/plan/auth errors (400/401/402/403/404/422)
+            if status_code in {400, 401, 402, 403, 404, 422}:
+                hint = ""
+                if status_code == 402 or err_code == "paid_plan_required":
+                    hint = (
+                        "\n  -> This Voice ID is a Voice Library / Professional voice, which "
+                        "ElevenLabs restricts to paid plans via API."
+                        "\n  -> Run `python generate_voiceover.py --list-voices` to see "
+                        "free 'premade' Voice IDs on your account, or upgrade your plan."
+                    )
+                elif status_code == 401:
+                    hint = "\n  -> Check that ELEVENLABS_API_KEY in .env is valid."
+                elif status_code == 404:
+                    hint = (
+                        "\n  -> Check that the VOICE ID exists and is added to your account "
+                        "(`--list-voices`)."
+                    )
+                raise RuntimeError(
+                    f"ElevenLabs API error (HTTP {status_code}) for '{line.speaker}' "
+                    f"({line.voice_id}): {clean_msg}{hint}"
+                ) from exc
+
+            if attempt < max_retries:
+                wait_s = attempt * 2.0
+                print(
+                    f"    [retry {attempt}/{max_retries - 1}] Transient error ({clean_msg}); "
+                    f"waiting {wait_s:.0f}s..."
+                )
+                time.sleep(wait_s)
+
+    _, clean_msg, _ = extract_api_error(last_err) if last_err else (None, "Unknown error", None)
+    raise RuntimeError(
+        f"Failed to generate audio for line {line.line_number} "
+        f"({line.speaker} / {line.voice_id}): {clean_msg}"
+    ) from last_err
+
+
+def decode_and_speedup(
+    mp3_bytes: bytes,
+    ffmpeg_path: str,
+    speed: float,
+    sample_rate: int = SAMPLE_RATE,
+) -> np.ndarray:
+    """Decode MP3 bytes and apply pitch-preserving speedup via FFmpeg -> float32 mono PCM."""
+    atempo_chain = build_atempo_filter(speed)
+    cmd = [
+        ffmpeg_path,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        "pipe:0",
+        "-af",
+        atempo_chain,
+        "-ac",
+        "1",
+        "-ar",
+        str(sample_rate),
+        "-f",
+        "f32le",
+        "pipe:1",
+    ]
+    proc = subprocess.run(cmd, input=mp3_bytes, capture_output=True, check=False, timeout=60)
+    if proc.returncode != 0:
+        err_msg = proc.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"FFmpeg decode/speedup failed: {err_msg}")
+
+    return np.frombuffer(proc.stdout, dtype=np.float32).copy()
+
+
+def crossfade_concat(
+    segments: list[np.ndarray],
+    crossfade_ms: float,
+    gap_ms: float = 0.0,
+    sample_rate: int = SAMPLE_RATE,
+) -> np.ndarray:
+    """Stitch audio segments with click-free cosine crossfades (and optional gap)."""
+    valid = [seg for seg in segments if seg.size > 0]
+    if not valid:
+        return np.zeros(0, dtype=np.float32)
+    if len(valid) == 1:
+        return valid[0].copy()
+
+    gap_samples = max(0, int(round(gap_ms * sample_rate / 1000.0)))
+    xfade_samples = max(0, int(round(crossfade_ms * sample_rate / 1000.0)))
+
+    if gap_samples > 0:
+        # With an explicit gap, apply tiny 3ms edge fades so there are zero clicks
+        edge_fade = min(int(round(3.0 * sample_rate / 1000.0)), 256)
+        silence_gap = np.zeros(gap_samples, dtype=np.float32)
+        pieces: list[np.ndarray] = []
+        for idx, seg in enumerate(valid):
+            s = seg.copy()
+            f = min(edge_fade, s.size // 4)
+            if f > 1:
+                ramp = 0.5 * (1.0 - np.cos(np.linspace(0.0, np.pi, f, dtype=np.float32)))
+                s[:f] *= ramp
+                s[-f:] *= ramp[::-1]
+            pieces.append(s)
+            if idx < len(valid) - 1:
+                pieces.append(silence_gap)
+        return np.concatenate(pieces)
+
+    # Zero-pause seamless cosine crossfade stitching
+    result = valid[0].copy()
+    for nxt in valid[1:]:
+        n = min(xfade_samples, result.size // 2, nxt.size // 2)
+        if n <= 1:
+            result = np.concatenate([result, nxt])
+            continue
+
+        t = np.linspace(0.0, np.pi, n, dtype=np.float32)
+        fade_out = 0.5 * (1.0 + np.cos(t))
+        fade_in = 0.5 * (1.0 - np.cos(t))
+
+        blended = result[-n:] * fade_out + nxt[:n] * fade_in
+        result = np.concatenate([result[:-n], blended, nxt[n:]])
+
+    return result
+
+
+def remove_silences_flawlessly(
+    audio: np.ndarray,
+    sample_rate: int = SAMPLE_RATE,
+    silence_db: float = DEFAULT_SILENCE_DB,
+    min_silence_ms: float = DEFAULT_MIN_SILENCE_MS,
+    crossfade_ms: float = DEFAULT_CROSSFADE_MS,
+) -> np.ndarray:
+    """
+    Sample-accurate dual-threshold (hysteresis) silence remover.
+
+    Why this cuts silences cleanly without messing up speech:
+      1. Bridges tiny vocal-fry dips (< 24ms) before island filtering so decaying word tails
+         never fragment or get chopped off.
+      2. Protects short unvoiced plosive release bursts (e.g. final 't'/'k'/'p'/'d' after a
+         stop closure) whenever they sit near speech or carry clear consonant energy.
+      3. Expands each speech region outward down to a softer tail threshold (-12 dB lower)
+         so soft consonants (s, f, h, th, sh) and word endings are 100% preserved.
+      4. Measures pause length BEFORE adding safety padding, so every true pause >= min_silence_ms
+         is cut accurately while natural stop-consonant closures (< min_silence_ms) stay intact.
+      5. Joins remaining segments with cosine crossfades and zero padding overlap -> zero clicks,
+         zero stuttering, zero leftover pauses.
+    """
+    if audio.size == 0:
+        return audio
+
+    # Remove DC offset
+    audio = audio - float(np.mean(audio))
+
+    frame_ms = 10.0
+    hop_ms = 2.0
+    frame_len = max(1, int(round(frame_ms * sample_rate / 1000.0)))
+    hop_len = max(1, int(round(hop_ms * sample_rate / 1000.0)))
+
+    if audio.size <= frame_len:
+        return audio
+
+    # Fast vectorized sliding-window RMS via cumulative sum of squares
+    sq = np.square(audio, dtype=np.float64)
+    csum = np.concatenate(([0.0], np.cumsum(sq)))
+    starts = np.arange(0, audio.size - frame_len + 1, hop_len)
+    window_mean_sq = (csum[starts + frame_len] - csum[starts]) / frame_len
+    rms = np.sqrt(np.maximum(window_mean_sq, 1e-12))
+    db = 20.0 * np.log10(rms)
+
+    # Adaptive hysteresis thresholds so quieter voices aren't over-clipped
+    voiced_frames = db[db > -55.0]
+    if voiced_frames.size == 0:
+        return audio
+
+    speech_ref_db = float(np.percentile(voiced_frames, 85))
+    speech_thresh_db = max(-48.0, min(silence_db, speech_ref_db - 20.0))
+    tail_thresh_db = max(-60.0, speech_thresh_db - 12.0)
+
+    is_speech = (db >= speech_thresh_db).copy()
+    if not np.any(is_speech):
+        return audio
+
+    # Step 1: Bridge tiny micro-dips (< 24ms) caused by vocal fry / glottal pulses
+    max_micro_dip_frames = max(1, int(round(24.0 / hop_ms)))
+    padded0 = np.concatenate(([False], is_speech, [False]))
+    ch0 = np.diff(padded0.astype(np.int8))
+    raw_starts = np.where(ch0 == 1)[0]
+    raw_ends = np.where(ch0 == -1)[0]
+    for k in range(len(raw_starts) - 1):
+        if (raw_starts[k + 1] - raw_ends[k]) <= max_micro_dip_frames:
+            is_speech[raw_ends[k] : raw_starts[k + 1]] = True
+
+    # Step 2: Locate contiguous speech islands
+    padded = np.concatenate(([False], is_speech, [False]))
+    changes = np.diff(padded.astype(np.int8))
+    island_starts = np.where(changes == 1)[0]
+    island_ends = np.where(changes == -1)[0]  # exclusive
+
+    # Keep all real speech islands + protect crisp consonant bursts (e.g. final 't'/'k'/'p')
+    # Only discard tiny (<14ms), quiet, isolated blips far (>85ms) from real speech.
+    min_isolated_frames = max(1, int(round(14.0 / hop_ms)))
+    near_speech_frames = int(round(85.0 / hop_ms))
+    major_mask = (island_ends - island_starts) >= min_isolated_frames
+
+    valid_islands: list[tuple[int, int]] = []
+    for idx, (f_start, f_end) in enumerate(zip(island_starts, island_ends)):
+        dur_frames = int(f_end - f_start)
+        peak_db = float(np.max(db[f_start:f_end]))
+        is_major = bool(major_mask[idx])
+
+        # Check proximity to any adjacent major speech island (protects final plosive bursts)
+        near_prev = idx > 0 and major_mask[idx - 1] and (f_start - island_ends[idx - 1]) <= near_speech_frames
+        near_next = (
+            idx + 1 < len(island_starts)
+            and major_mask[idx + 1]
+            and (island_starts[idx + 1] - f_end) <= near_speech_frames
+        )
+        strong_burst = dur_frames >= 3 and peak_db >= (speech_thresh_db + 8.0)
+
+        if is_major or near_prev or near_next or strong_burst:
+            valid_islands.append((int(f_start), int(f_end)))
+
+    if not valid_islands:
+        return audio
+
+    # Step 3: Expand each island outward into soft consonant onsets & decaying word tails
+    max_expand_left = int(round(65.0 / hop_ms))
+    max_expand_right = int(round(85.0 / hop_ms))
+    num_frames = db.size
+
+    expanded_intervals: list[tuple[int, int]] = []
+    for f_start, f_end in valid_islands:
+        s_idx = f_start
+        steps = 0
+        while s_idx > 0 and steps < max_expand_left and db[s_idx - 1] >= tail_thresh_db:
+            s_idx -= 1
+            steps += 1
+
+        e_idx = f_end
+        steps = 0
+        while e_idx < num_frames and steps < max_expand_right and db[e_idx] >= tail_thresh_db:
+            e_idx += 1
+            steps += 1
+
+        samp_start = int(starts[s_idx])
+        samp_end = min(audio.size, int(starts[e_idx - 1]) + frame_len)
+        expanded_intervals.append((samp_start, samp_end))
+
+    # Step 4: Merge intervals separated by true silences shorter than min_silence_ms
+    # (Measured BEFORE safety padding so the pause threshold is exact!)
+    min_silence_samples = int(round(min_silence_ms * sample_rate / 1000.0))
+    merged: list[list[int]] = [[expanded_intervals[0][0], expanded_intervals[0][1]]]
+    for s_start, s_end in expanded_intervals[1:]:
+        prev_end = merged[-1][1]
+        if s_start - prev_end < min_silence_samples:
+            merged[-1][1] = max(prev_end, s_end)
+        else:
+            merged.append([s_start, s_end])
+
+    # Step 5: Add micro safety padding without ever overlapping adjacent cut segments
+    pre_pad_samples = int(round(10.0 * sample_rate / 1000.0))
+    post_pad_samples = int(round(14.0 * sample_rate / 1000.0))
+    padded_intervals: list[list[int]] = [
+        [max(0, s - pre_pad_samples), min(audio.size, e + post_pad_samples)]
+        for s, e in merged
+    ]
+    for k in range(len(padded_intervals) - 1):
+        if padded_intervals[k][1] > padded_intervals[k + 1][0]:
+            mid = (merged[k][1] + merged[k + 1][0]) // 2
+            padded_intervals[k][1] = mid
+            padded_intervals[k + 1][0] = mid
+
+    # Step 6: Extract speech segments and stitch seamlessly with cosine crossfades
+    segments = [audio[s:e] for s, e in padded_intervals if e > s]
+    cleaned = crossfade_concat(
+        segments,
+        crossfade_ms=crossfade_ms,
+        gap_ms=0.0,
+        sample_rate=sample_rate,
+    )
+
+    # Apply subtle 3ms fade-in/out on clip boundaries
+    edge = min(int(round(3.0 * sample_rate / 1000.0)), cleaned.size // 4)
+    if edge > 1:
+        ramp = 0.5 * (1.0 - np.cos(np.linspace(0.0, np.pi, edge, dtype=np.float32)))
+        cleaned[:edge] *= ramp
+        cleaned[-edge:] *= ramp[::-1]
+
+    return cleaned
+
+
+def normalize_loudness(
+    audio: np.ndarray,
+    target_rms_db: float = DEFAULT_TARGET_RMS_DB,
+    peak_ceiling_db: float = -1.0,
+) -> np.ndarray:
+    """Normalize speech loudness consistently across voices without clipping."""
+    if audio.size == 0:
+        return audio
+
+    rms = float(np.sqrt(np.mean(np.square(audio, dtype=np.float64))))
+    if rms < 1e-6:
+        return audio
+
+    target_rms = 10.0 ** (target_rms_db / 20.0)
+    gain = target_rms / rms
+    # Cap extreme gain boosts on whisper-only clips
+    gain = min(gain, 4.0)
+    scaled = audio * np.float32(gain)
+
+    # Soft peak protection at peak_ceiling_db
+    peak_limit = float(10.0 ** (peak_ceiling_db / 20.0))
+    peak = float(np.max(np.abs(scaled)))
+    if peak > peak_limit:
+        scaled = scaled * np.float32(peak_limit / peak)
+
+    return scaled
+
+
+def export_audio(
+    audio: np.ndarray,
+    output_path: Path,
+    ffmpeg_path: str,
+    sample_rate: int = SAMPLE_RATE,
+    bitrate: str = "192k",
+) -> None:
+    """Encode float32 mono PCM numpy array to MP3 or WAV via FFmpeg."""
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    pcm_bytes = np.clip(audio, -1.0, 1.0).astype(np.float32).tobytes()
+
+    cmd = [
+        ffmpeg_path,
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "f32le",
+        "-ar",
+        str(sample_rate),
+        "-ac",
+        "1",
+        "-i",
+        "pipe:0",
+    ]
+    if output_path.suffix.lower() == ".wav":
+        cmd += ["-c:a", "pcm_s16le", str(output_path)]
+    else:
+        cmd += ["-c:a", "libmp3lame", "-b:a", bitrate, str(output_path)]
+
+    proc = subprocess.run(cmd, input=pcm_bytes, capture_output=True, check=False, timeout=60)
+    if proc.returncode != 0:
+        err_msg = proc.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"FFmpeg export failed for {output_path}: {err_msg}")
+
+
+def format_duration(seconds: float) -> str:
+    mins, secs = divmod(seconds, 60.0)
+    if mins >= 1:
+        return f"{int(mins)}m {secs:05.2f}s"
+    return f"{secs:.2f}s"
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Generate multi-voice ElevenLabs voiceover from a .txt script, "
+            "speed up by 1.2x, and remove all silences flawlessly."
+        )
+    )
+    parser.add_argument(
+        "script",
+        nargs="?",
+        default=DEFAULT_SCRIPT_FILE,
+        help=f"Path to the input .txt script file (default: {DEFAULT_SCRIPT_FILE})",
+    )
+    parser.add_argument(
+        "-o",
+        "--output",
+        default=None,
+        help="Output audio path (default: output/<script_name>_final.mp3)",
+    )
+    parser.add_argument(
+        "--speed",
+        type=float,
+        default=DEFAULT_SPEED,
+        help=f"Playback speed multiplier for all voices (default: {DEFAULT_SPEED})",
+    )
+    parser.add_argument(
+        "--model",
+        default=DEFAULT_MODEL_ID,
+        help=f"ElevenLabs model ID (default: {DEFAULT_MODEL_ID})",
+    )
+    parser.add_argument(
+        "--silence-db",
+        type=float,
+        default=DEFAULT_SILENCE_DB,
+        help=f"Silence detection threshold in dBFS (default: {DEFAULT_SILENCE_DB})",
+    )
+    parser.add_argument(
+        "--min-silence-ms",
+        type=float,
+        default=DEFAULT_MIN_SILENCE_MS,
+        help=f"Minimum internal silence length in ms to cut (default: {DEFAULT_MIN_SILENCE_MS})",
+    )
+    parser.add_argument(
+        "--line-gap-ms",
+        type=float,
+        default=DEFAULT_LINE_GAP_MS,
+        help=f"Pause in ms between lines (default: {DEFAULT_LINE_GAP_MS} = no pauses)",
+    )
+    parser.add_argument(
+        "--crossfade-ms",
+        type=float,
+        default=DEFAULT_CROSSFADE_MS,
+        help=f"Crossfade in ms at every cut/join to prevent clicks (default: {DEFAULT_CROSSFADE_MS})",
+    )
+    parser.add_argument(
+        "--wav",
+        action="store_true",
+        help="Also export a lossless .wav file next to the .mp3",
+    )
+    parser.add_argument(
+        "--save-clips",
+        action="store_true",
+        help="Also save each processed line as an individual MP3 clip",
+    )
+    parser.add_argument(
+        "--no-cache",
+        action="store_true",
+        help="Ignore cached API clips and regenerate all lines fresh from ElevenLabs",
+    )
+    parser.add_argument(
+        "--list-voices",
+        action="store_true",
+        help="List all Voice IDs available on your ElevenLabs account and exit",
+    )
+    return parser.parse_args()
+
+
+def main() -> int:
+    base_dir = Path(__file__).resolve().parent
+    load_dotenv(base_dir / ".env")
+    load_dotenv()  # Also check current working directory .env if different
+
+    args = parse_args()
+
+    api_key = os.getenv("ELEVENLABS_API_KEY", "").strip()
+    if not api_key:
+        print("ERROR: ELEVENLABS_API_KEY is not set.")
+        print(f"Add your key to {base_dir / '.env'} like:")
+        print("  ELEVENLABS_API_KEY=sk_your_key_here")
+        return 1
+
+    if args.list_voices:
+        return list_account_voices(ElevenLabs(api_key=api_key))
+
+    script_path = Path(args.script)
+    if not script_path.is_absolute():
+        if not script_path.exists() and (base_dir / script_path).exists():
+            script_path = base_dir / script_path
+        else:
+            script_path = script_path.resolve()
+
+    if args.output:
+        output_path = Path(args.output).resolve()
+    else:
+        output_path = base_dir / "output" / f"{script_path.stem}_final.mp3"
+
+    cache_dir = base_dir / ".cache" / "audio"
+
+    print("=" * 64)
+    print("  ElevenLabs Multi-Voice Generator (1.2x Speed | Zero Pauses)")
+    print("=" * 64)
+
+    try:
+        ffmpeg_path = ensure_ffmpeg()
+        lines = parse_script_file(script_path)
+    except Exception as exc:  # noqa: BLE001
+        print(f"\nERROR: {exc}")
+        return 1
+
+    unique_speakers = {}
+    for item in lines:
+        unique_speakers[item.speaker] = item.voice_id
+
+    print(f"Script   : {script_path}")
+    print(f"Lines    : {len(lines)}")
+    print(
+        "Voices   : "
+        + ", ".join(f"{spk} ({vid})" for spk, vid in unique_speakers.items())
+    )
+    print(f"Model    : {args.model}")
+    print(f"Speed    : {args.speed}x (pitch-preserved)")
+    print(f"Pauses   : {args.line_gap_ms:.0f}ms gap | cut silences >= {args.min_silence_ms:.0f}ms")
+    print("-" * 64)
+
+    client = ElevenLabs(api_key=api_key, timeout=45.0)
+    processed_clips: list[np.ndarray] = []
+    total_raw_secs = 0.0
+    total_clean_secs = 0.0
+    clips_dir = output_path.parent / f"{script_path.stem}_clips"
+
+    for idx, line in enumerate(lines, start=1):
+        prev_text = (
+            lines[idx - 2].text
+            if idx >= 2 and lines[idx - 2].voice_id == line.voice_id
+            else None
+        )
+        next_text = (
+            lines[idx].text
+            if idx < len(lines) and lines[idx].voice_id == line.voice_id
+            else None
+        )
+
+        preview = line.text if len(line.text) <= 46 else line.text[:43] + "..."
+        print(f"[{idx:02d}/{len(lines):02d}] {line.speaker:<10} | \"{preview}\"")
+
+        try:
+            mp3_bytes, from_cache = generate_line_audio(
+                client=client,
+                line=line,
+                model_id=args.model,
+                cache_dir=cache_dir,
+                use_cache=not args.no_cache,
+                previous_text=prev_text,
+                next_text=next_text,
+            )
+            sped_audio = decode_and_speedup(
+                mp3_bytes=mp3_bytes,
+                ffmpeg_path=ffmpeg_path,
+                speed=args.speed,
+            )
+            cleaned_audio = remove_silences_flawlessly(
+                audio=sped_audio,
+                silence_db=args.silence_db,
+                min_silence_ms=args.min_silence_ms,
+                crossfade_ms=args.crossfade_ms,
+            )
+            cleaned_audio = normalize_loudness(cleaned_audio)
+        except Exception as exc:  # noqa: BLE001
+            print(f"\nERROR on line {line.line_number}: {exc}")
+            return 1
+
+        raw_dur = sped_audio.size / SAMPLE_RATE
+        clean_dur = cleaned_audio.size / SAMPLE_RATE
+        cut_dur = max(0.0, raw_dur - clean_dur)
+        total_raw_secs += raw_dur
+        total_clean_secs += clean_dur
+
+        source_tag = "cached" if from_cache else "API"
+        print(
+            f"        -> {source_tag:6} | {raw_dur:.2f}s -> {clean_dur:.2f}s "
+            f"(cut {cut_dur:.2f}s silence)"
+        )
+
+        if args.save_clips:
+            safe_spk = re.sub(r"[^A-Za-z0-9_-]+", "_", line.speaker).strip("_")
+            clip_path = clips_dir / f"{idx:02d}_{safe_spk}.mp3"
+            export_audio(cleaned_audio, clip_path, ffmpeg_path)
+
+        processed_clips.append(cleaned_audio)
+
+    print("-" * 64)
+    print("Stitching all voices with zero pauses & click-free crossfades...")
+
+    final_audio = crossfade_concat(
+        processed_clips,
+        crossfade_ms=args.crossfade_ms,
+        gap_ms=args.line_gap_ms,
+    )
+    final_audio = normalize_loudness(final_audio)
+
+    export_audio(final_audio, output_path, ffmpeg_path)
+    wav_path: Path | None = None
+    if args.wav:
+        wav_path = output_path.with_suffix(".wav")
+        export_audio(final_audio, wav_path, ffmpeg_path)
+
+    final_secs = final_audio.size / SAMPLE_RATE
+    total_saved = max(0.0, total_raw_secs - final_secs)
+
+    print("=" * 64)
+    print("  DONE!")
+    print(f"  Output MP3      : {output_path}")
+    if wav_path:
+        print(f"  Output WAV      : {wav_path}")
+    if args.save_clips:
+        print(f"  Line Clips      : {clips_dir}")
+    print(f"  Sped-up Raw     : {format_duration(total_raw_secs)}")
+    print(f"  Final Duration  : {format_duration(final_secs)}")
+    print(f"  Silence Removed : {format_duration(total_saved)}")
+    print("=" * 64)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+

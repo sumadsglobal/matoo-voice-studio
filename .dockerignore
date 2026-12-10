@@ -1,0 +1,10 @@
+.venv/
+.env
+.cache/
+output/
+__pycache__/
+*.pyc
+*.bat
+script.txt
+.git/
+

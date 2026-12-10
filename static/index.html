@@ -1,0 +1,296 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Matoo — Multi-Voice Silence Cutter</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <!-- Slim Top Bar -->
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <span class="brand-name">Matoo</span>
+        <span class="brand-sep">/</span>
+        <span class="brand-sub">Voice Cutter</span>
+      </div>
+
+      <div class="topbar-actions">
+        <button id="openVoicesBtn" class="top-btn" type="button">
+          Voices
+          <span id="voiceCountTag" class="count-tag hidden">0</span>
+        </button>
+
+        <button id="apiKeyStatusBtn" class="top-btn key-status-btn" type="button">
+          <span id="keyStatusDot" class="status-dot dot-warn"></span>
+          <span id="keyStatusText">Connect API Key</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <!-- One-Time API Key Setup Banner (auto-hides forever once saved) -->
+  <div id="keySetupBanner" class="key-banner hidden">
+    <div class="key-banner-inner">
+      <div class="key-banner-copy">
+        <strong>Connect your ElevenLabs API key once</strong>
+        <span>Saved automatically in this browser so you won't need to enter it again. Never stored on the server.</span>
+      </div>
+      <form id="keyBannerForm" class="key-banner-form">
+        <div class="key-input-group">
+          <input
+            id="bannerKeyInput"
+            type="password"
+            placeholder="sk_..."
+            autocomplete="off"
+            spellcheck="false"
+            required
+          />
+          <button id="bannerToggleKey" class="ghost-inline-btn" type="button">Show</button>
+        </div>
+        <button id="bannerSaveKeyBtn" class="btn btn-ink" type="submit">Save Key</button>
+      </form>
+      <div id="bannerKeyError" class="inline-err hidden"></div>
+    </div>
+  </div>
+
+  <!-- Main Asymmetric Studio Workspace -->
+  <main class="workspace">
+    <!-- Left Column: Primary Script Surface + Output Deck -->
+    <section class="main-col">
+      <!-- Script Sheet -->
+      <div class="sheet">
+        <div class="sheet-bar">
+          <div class="sheet-bar-left">
+            <span class="section-label">SCRIPT</span>
+            <span id="filenameTag" class="file-tag">script.txt</span>
+          </div>
+          <div class="sheet-bar-right">
+            <button id="loadExampleBtn" class="text-btn" type="button">Load example</button>
+            <span class="bar-dot">&middot;</span>
+            <label class="text-btn upload-label">
+              Upload .txt
+              <input id="fileUploadInput" type="file" accept=".txt,text/plain" hidden />
+            </label>
+            <span class="bar-dot">&middot;</span>
+            <button id="clearScriptBtn" class="text-btn" type="button">Clear</button>
+          </div>
+        </div>
+
+        <div id="dropZone" class="editor-wrap">
+          <textarea
+            id="scriptTextarea"
+            rows="13"
+            spellcheck="false"
+            placeholder="Paste lines or drop a .txt file here&#10;&#10;hey, whos the ugliest person in your house - adam VOICE ID: pNInz6obpgDQGcFmaJgB&#10;its definitely my sister, shes so ugly - liam VOICE ID: TX3LPaxmHKxFdv7VOQHJ"
+          ></textarea>
+          <div id="dropOverlay" class="drop-overlay hidden">
+            <span>Drop .txt file to load script</span>
+          </div>
+        </div>
+
+        <div id="parseStatus" class="sheet-footer">
+          <span class="muted">Format: dialogue - speaker VOICE ID: &lt;id&gt;</span>
+        </div>
+      </div>
+
+      <!-- Output Deck (Visible after generation) -->
+      <section id="resultCard" class="sheet output-sheet hidden">
+        <div class="sheet-bar">
+          <div class="sheet-bar-left">
+            <span class="section-label">OUTPUT</span>
+            <span class="output-summary-inline">
+              <strong id="statFinalDur">—</strong>
+              <span class="bar-dot">&middot;</span>
+              <span id="statSilenceCut" class="accent-text">—</span> cut
+              <span class="bar-dot">&middot;</span>
+              <span id="statSpeed">—</span>
+              <span class="bar-dot">&middot;</span>
+              <span id="statLines">—</span> lines
+            </span>
+          </div>
+          <div class="output-downloads">
+            <a id="downloadMp3Btn" class="btn btn-ink btn-sm" download>Download MP3</a>
+            <a id="downloadWavBtn" class="btn btn-outline btn-sm" download>WAV</a>
+            <a id="downloadZipBtn" class="btn btn-outline btn-sm" download>Separate Clips (.zip)</a>
+          </div>
+        </div>
+
+        <!-- Combined Track Waveform Player -->
+        <div class="player-deck">
+          <button id="playPauseBtn" class="play-circle" type="button" aria-label="Play or pause combined audio">
+            <svg id="playIcon" viewBox="0 0 16 16" fill="currentColor" width="14" height="14">
+              <path d="M4 2.5v11l9.5-5.5L4 2.5z" />
+            </svg>
+            <svg id="pauseIcon" class="hidden" viewBox="0 0 16 16" fill="currentColor" width="14" height="14">
+              <rect x="3" y="2.5" width="3.5" height="11" rx="0.8" />
+              <rect x="9.5" y="2.5" width="3.5" height="11" rx="0.8" />
+            </svg>
+          </button>
+
+          <div class="waveform-area">
+            <canvas id="waveformCanvas" height="64"></canvas>
+            <div class="player-meta">
+              <span id="currentTimeLabel" class="mono">0:00.0</span>
+              <span class="muted">Combined single track &middot; click waveform to seek</span>
+              <span id="totalTimeLabel" class="mono">0:00.0</span>
+            </div>
+          </div>
+          <audio id="audioPlayer" preload="auto"></audio>
+        </div>
+
+        <!-- Separate Line Clips Table -->
+        <div class="clips-section">
+          <div class="clips-header">
+            <span class="section-label">SEPARATE CLIPS</span>
+            <span class="muted">Each line individually sped up &amp; silence-cut</span>
+          </div>
+          <div id="resultBreakdown" class="clips-table"></div>
+        </div>
+      </section>
+    </section>
+
+    <!-- Right Column: Studio Controls Inspector -->
+    <aside class="side-col">
+      <div class="inspector">
+        <div class="inspector-group">
+          <div class="inspector-head">
+            <label for="speedSlider" class="section-label">SPEED</label>
+            <span id="speedValueLabel" class="speed-readout">1.20x</span>
+          </div>
+          <div class="segmented" id="speedPresets">
+            <button type="button" class="seg-btn" data-speed="1.0">1.0</button>
+            <button type="button" class="seg-btn" data-speed="1.1">1.1</button>
+            <button type="button" class="seg-btn active" data-speed="1.2">1.2</button>
+            <button type="button" class="seg-btn" data-speed="1.3">1.3</button>
+            <button type="button" class="seg-btn" data-speed="1.5">1.5</button>
+          </div>
+          <input id="speedSlider" class="range-input" type="range" min="0.8" max="1.6" step="0.05" value="1.2" />
+          <p class="helper-text">Pitch-preserved FFmpeg time-stretch applied to every voice.</p>
+        </div>
+
+        <div class="inspector-group">
+          <label for="modelSelect" class="section-label">MODEL</label>
+          <select id="modelSelect" class="select-input">
+            <option value="eleven_multilingual_v2" selected>eleven_multilingual_v2</option>
+            <option value="eleven_flash_v2_5">eleven_flash_v2_5 (Fast)</option>
+            <option value="eleven_turbo_v2_5">eleven_turbo_v2_5</option>
+          </select>
+        </div>
+
+        <div class="inspector-group">
+          <details class="tuning-details">
+            <summary>Silence cutter settings</summary>
+            <div class="tuning-grid">
+              <div class="mini-field">
+                <label for="lineGapInput">Line gap (ms)</label>
+                <input id="lineGapInput" type="number" min="0" max="500" step="10" value="0" />
+              </div>
+              <div class="mini-field">
+                <label for="minSilenceInput">Cut pauses &ge; (ms)</label>
+                <input id="minSilenceInput" type="number" min="50" max="400" step="5" value="95" />
+              </div>
+              <div class="mini-field">
+                <label for="silenceDbInput">Threshold (dBFS)</label>
+                <input id="silenceDbInput" type="number" min="-55" max="-20" step="1" value="-36" />
+              </div>
+              <div class="mini-field">
+                <label for="crossfadeInput">Crossfade (ms)</label>
+                <input id="crossfadeInput" type="number" min="0" max="30" step="1" value="8" />
+              </div>
+            </div>
+            <label class="check-row">
+              <input id="useCacheCheckbox" type="checkbox" checked />
+              <span>Reuse recent clips (30m) when tweaking speed</span>
+            </label>
+          </details>
+        </div>
+
+        <div class="inspector-cta">
+          <button id="generateBtn" class="btn btn-ink btn-full" type="button">
+            <span class="btn-label">Generate 1.2x Audio</span>
+          </button>
+
+          <div id="generateError" class="inline-err hidden"></div>
+
+          <div id="progressSection" class="progress-box hidden">
+            <div class="progress-head">
+              <span id="progressMessage">Preparing...</span>
+              <span id="progressPercent" class="mono">0%</span>
+            </div>
+            <div class="progress-rail">
+              <div id="progressFill" class="progress-bar" style="width: 0%"></div>
+            </div>
+            <div id="lineProgressList" class="live-feed"></div>
+          </div>
+        </div>
+      </div>
+
+      <p class="side-footnote">
+        Files auto-delete from the server after 30 minutes. Your API key stays exclusively in your browser.
+      </p>
+    </aside>
+  </main>
+
+  <!-- API Key Modal (only shown when user clicks Change/Connect in top bar) -->
+  <div id="keyModalBackdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="keyModalTitle">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2 id="keyModalTitle">ElevenLabs API Key</h2>
+        <button id="closeKeyModalBtn" class="icon-close" type="button" aria-label="Close">&times;</button>
+      </div>
+      <p class="modal-desc">
+        Stored permanently in your browser's local storage and sent directly per request. Never written to the server.
+      </p>
+      <form id="keyModalForm">
+        <div class="key-input-group">
+          <input
+            id="modalKeyInput"
+            type="password"
+            placeholder="sk_..."
+            autocomplete="off"
+            spellcheck="false"
+            required
+          />
+          <button id="modalToggleKey" class="ghost-inline-btn" type="button">Show</button>
+        </div>
+        <div id="modalKeyError" class="inline-err hidden"></div>
+        <div class="modal-actions">
+          <button id="removeKeyBtn" class="btn btn-danger-ghost btn-sm hidden" type="button">Remove Key</button>
+          <div class="modal-actions-right">
+            <a href="https://elevenlabs.io/app/settings/api-keys" target="_blank" rel="noopener noreferrer" class="text-btn">Get key &rarr;</a>
+            <button id="modalSaveKeyBtn" class="btn btn-ink btn-sm" type="submit">Save &amp; Verify</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Slide-Over Voice Browser Drawer -->
+  <div id="voicesBackdrop" class="drawer-backdrop hidden">
+    <aside class="drawer-panel" role="dialog" aria-label="Account Voices">
+      <div class="drawer-head">
+        <div>
+          <h2>Account Voices</h2>
+          <p id="voicesSubtitle" class="muted">Click any voice to preview, copy ID, or insert a line.</p>
+        </div>
+        <button id="closeVoicesBtn" class="icon-close" type="button" aria-label="Close">&times;</button>
+      </div>
+
+      <div class="drawer-tools">
+        <input id="voiceSearchInput" type="text" placeholder="Search by name, category, or ID..." />
+        <button id="refreshVoicesBtn" class="btn btn-outline btn-sm" type="button">Refresh</button>
+      </div>
+
+      <div id="voicesError" class="inline-err hidden"></div>
+      <div id="voicesList" class="drawer-list"></div>
+    </aside>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
