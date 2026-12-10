@@ -41,22 +41,28 @@ from generate_voiceover import (
     DEFAULT_SILENCE_DB,
     DEFAULT_SPEAKER_GAP_MS,
     DEFAULT_SPEED,
+    DEFAULT_SPEED_MODE,
     DEFAULT_VOICE_ID,
     DEFAULT_VOICE_NAME,
     SAMPLE_RATE,
     ScriptLine,
+    build_voice_settings,
+    check_script_voices,
     decode_and_speedup,
     ensure_ffmpeg,
     export_audio,
     extract_api_error,
+    fetch_tts_models,
     generate_line_audio,
-    get_voice_settings_for_speed,
     merge_consecutive_speaker_lines,
+    model_max_chars,
     normalize_clips_by_speaker,
     parse_script_text,
     remove_silences_flawlessly,
+    settings_fingerprint,
     split_speed_factors,
     stitch_dialogue_clips,
+    summarize_voices,
 )
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -68,12 +74,13 @@ CACHE_ROOT = TEMP_ROOT / "cache"
 JOB_TTL_SECONDS = 30 * 60       # Auto-delete generated exports after 30 minutes
 CACHE_TTL_SECONDS = 30 * 60     # Auto-delete per-session temp cache after 30 minutes
 MAX_SCRIPT_LINES = 120          # Safety cap per web request
+MAX_SCRIPT_CHARS = 200_000      # Safety cap on raw script size per request
 MAX_CONCURRENT_TTS = 2          # Safe for ElevenLabs Free/Starter concurrency limits
 
 app = FastAPI(
     title="Matoo Voice Studio",
     description="Multi-voice ElevenLabs generator with 1.2x pitch-preserved speed and flawless silence removal.",
-    version="1.0.0",
+    version="1.1.0",
 )
 
 app.add_middleware(
@@ -94,24 +101,40 @@ class VoicesRequest(BaseModel):
     api_key: str = Field(..., min_length=5)
 
 
+class CatalogVoice(BaseModel):
+    """One voice from the user's ElevenLabs account (as returned by /api/voices)."""
+
+    name: str = Field(..., max_length=200)
+    voice_id: str = Field(..., max_length=64)
+    category: str | None = Field(default=None, max_length=40)
+
+
+# New clients send a list of voices; the old {name: voice_id} map is still accepted.
+VoiceCatalog = list[CatalogVoice] | dict[str, str] | None
+
+
 class ParseRequest(BaseModel):
-    script_text: str = Field(..., min_length=1)
+    script_text: str = Field(..., min_length=1, max_length=MAX_SCRIPT_CHARS)
     default_voice_id: str = Field(default=DEFAULT_VOICE_ID)
     default_speaker: str = Field(default=DEFAULT_VOICE_NAME)
-    voice_catalog: dict[str, str] | None = Field(default=None)
+    voice_catalog: VoiceCatalog = Field(default=None)
     merge_same_speaker: bool = Field(default=DEFAULT_MERGE_SAME_SPEAKER)
+    model_id: str | None = Field(default=None, max_length=64)
 
 
 class GenerateRequest(BaseModel):
     api_key: str = Field(..., min_length=5)
-    script_text: str = Field(..., min_length=1)
+    script_text: str = Field(..., min_length=1, max_length=MAX_SCRIPT_CHARS)
     filename: str = Field(default="voiceover", max_length=80)
-    model_id: str = Field(default=DEFAULT_MODEL_ID)
+    model_id: str = Field(default=DEFAULT_MODEL_ID, min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_.-]+$")
     default_voice_id: str = Field(default=DEFAULT_VOICE_ID)
     default_speaker: str = Field(default=DEFAULT_VOICE_NAME)
-    voice_catalog: dict[str, str] | None = Field(default=None)
+    voice_catalog: VoiceCatalog = Field(default=None)
     merge_same_speaker: bool = Field(default=DEFAULT_MERGE_SAME_SPEAKER)
+    # Generate even though some speakers matched no voice and were given one automatically
+    allow_auto_voices: bool = Field(default=False)
     speed: float = Field(default=DEFAULT_SPEED, ge=0.5, le=2.5)
+    speed_mode: str = Field(default=DEFAULT_SPEED_MODE, pattern=r"^(after|native)$")
     silence_db: float = Field(default=DEFAULT_SILENCE_DB, ge=-60.0, le=-15.0)
     min_silence_ms: float = Field(default=DEFAULT_MIN_SILENCE_MS, ge=40.0, le=500.0)
     line_gap_ms: float = Field(default=DEFAULT_LINE_GAP_MS, ge=0.0, le=1000.0)
@@ -159,6 +182,46 @@ def sse_event(event: str, data: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(data)}\n\n"
 
 
+def catalog_payload(catalog: VoiceCatalog) -> list[dict[str, Any]] | dict[str, str] | None:
+    if isinstance(catalog, list):
+        return [v.model_dump() for v in catalog]
+    return catalog
+
+
+def parse_for_request(
+    script_text: str,
+    default_voice_id: str,
+    default_speaker: str,
+    catalog: list[dict[str, Any]] | dict[str, str] | None,
+    merge_same_speaker: bool,
+) -> tuple[list[ScriptLine], list[ScriptLine]]:
+    """Parse a script exactly like /api/generate will: (raw lines, spoken blocks)."""
+    raw_lines = parse_script_text(
+        script_text,
+        source_name="script.txt",
+        default_voice_id=default_voice_id or DEFAULT_VOICE_ID,
+        default_speaker=default_speaker or DEFAULT_VOICE_NAME,
+        voice_catalog=catalog,
+    )
+    lines = merge_consecutive_speaker_lines(raw_lines) if merge_same_speaker else raw_lines
+    return raw_lines, lines
+
+
+def too_long_message(lines: list[ScriptLine], model_id: str) -> str | None:
+    limit = model_max_chars(model_id)
+    for line in lines:
+        if len(line.text) > limit:
+            return (
+                f"Line {line.line_number} ({line.speaker}) is {len(line.text):,} characters, but "
+                f"{model_id} takes at most {limit:,} per request. Split it into shorter lines."
+            )
+    return None
+
+
+def voice_label(v: dict[str, Any]) -> str:
+    return str(v.get("voice_name") or v.get("voice_id"))
+
+
 def get_scoped_cache_dir(api_key: str) -> Path:
     """Isolate temporary clip cache per API key using a one-way hash (never stores key)."""
     key_hash = hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:16]
@@ -187,40 +250,41 @@ async def health() -> dict[str, Any]:
 
 @app.post("/api/parse")
 async def parse_endpoint(req: ParseRequest) -> dict[str, Any]:
+    catalog = catalog_payload(req.voice_catalog)
     try:
-        raw_lines = parse_script_text(
+        raw_lines, lines = await asyncio.to_thread(
+            parse_for_request,
             req.script_text,
-            source_name="script.txt",
-            default_voice_id=req.default_voice_id or DEFAULT_VOICE_ID,
-            default_speaker=req.default_speaker or DEFAULT_VOICE_NAME,
-            voice_catalog=req.voice_catalog,
+            req.default_voice_id,
+            req.default_speaker,
+            catalog,
+            req.merge_same_speaker,
         )
     except ValueError as exc:
-        return {"ok": False, "error": str(exc), "lines": [], "voices": []}
+        return {"ok": False, "error": str(exc), "lines": [], "voices": [], "warnings": []}
 
-    lines = (
-        merge_consecutive_speaker_lines(raw_lines)
-        if req.merge_same_speaker
-        else raw_lines
-    )
-
-    voices_map: dict[str, str] = {}
-    for line in lines:
-        voices_map[line.speaker] = line.voice_id
+    voices, warnings = summarize_voices(raw_lines, catalog)
+    if req.model_id:
+        msg = too_long_message(lines, req.model_id)
+        if msg:
+            warnings.append(msg)
 
     return {
         "ok": True,
         "line_count": len(raw_lines),
         "block_count": len(lines),
         "char_count": sum(len(l.text) for l in lines),
-        "voices": [
-            {"speaker": spk, "voice_id": vid} for spk, vid in voices_map.items()
-        ],
+        "catalog_loaded": bool(catalog),
+        "voices": voices,
+        "warnings": warnings,
+        "needs_confirmation": any(v["source"] == "auto" for v in voices),
         "lines": [
             {
                 "line_number": l.line_number,
                 "speaker": l.speaker,
                 "voice_id": l.voice_id,
+                "voice_name": l.voice_name,
+                "voice_source": l.voice_source,
                 "text": l.text,
             }
             for l in lines
@@ -249,13 +313,29 @@ async def voices_endpoint(req: VoicesRequest) -> dict[str, Any]:
                     "gender": labels.get("gender") if isinstance(labels, dict) else None,
                 }
             )
-        # Put premade voices first for easy free-tier visibility, then alphabetical
-        items.sort(key=lambda x: (0 if x["category"] == "premade" else 1, x["name"].lower()))
+        # Your own voices (library, cloned, professional...) first, ElevenLabs' premade ones after
+        items.sort(key=lambda x: (1 if x["category"] == "premade" else 0, x["name"].lower()))
         return items
 
     try:
         voices = await asyncio.to_thread(_fetch)
         return {"ok": True, "voices": voices}
+    except Exception as exc:  # noqa: BLE001
+        status_code, clean_msg, _ = extract_api_error(exc)
+        http_status = 401 if status_code == 401 else 400
+        raise HTTPException(status_code=http_status, detail=clean_msg) from exc
+
+
+@app.post("/api/models")
+async def models_endpoint(req: VoicesRequest) -> dict[str, Any]:
+    api_key = req.api_key.strip()
+
+    def _fetch() -> list[dict[str, Any]]:
+        return fetch_tts_models(ElevenLabs(api_key=api_key, timeout=20.0))
+
+    try:
+        models = await asyncio.to_thread(_fetch)
+        return {"ok": True, "models": models, "default_model_id": DEFAULT_MODEL_ID}
     except Exception as exc:  # noqa: BLE001
         status_code, clean_msg, _ = extract_api_error(exc)
         http_status = 401 if status_code == 401 else 400
@@ -273,14 +353,17 @@ async def generate_endpoint(req: GenerateRequest) -> StreamingResponse:
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
+    catalog = catalog_payload(req.voice_catalog)
     try:
-        raw_lines = parse_script_text(
+        raw_lines, lines = await asyncio.to_thread(
+            parse_for_request,
             req.script_text,
-            source_name="script.txt",
-            default_voice_id=req.default_voice_id or DEFAULT_VOICE_ID,
-            default_speaker=req.default_speaker or DEFAULT_VOICE_NAME,
-            voice_catalog=req.voice_catalog,
+            req.default_voice_id,
+            req.default_speaker,
+            catalog,
+            req.merge_same_speaker,
         )
+        native_speed, post_speed = split_speed_factors(req.speed, req.speed_mode, req.model_id)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -290,12 +373,22 @@ async def generate_endpoint(req: GenerateRequest) -> StreamingResponse:
             detail=f"Script has {len(raw_lines)} lines (web limit is {MAX_SCRIPT_LINES} lines per run).",
         )
 
-    lines = (
-        merge_consecutive_speaker_lines(raw_lines)
-        if req.merge_same_speaker
-        else raw_lines
-    )
-    native_speed, post_speed = split_speed_factors(req.speed)
+    too_long = too_long_message(lines, req.model_id)
+    if too_long:
+        raise HTTPException(status_code=400, detail=too_long)
+
+    # Never swap voices silently: a speaker that matched no voice needs an explicit OK
+    parsed_voices, _ = summarize_voices(raw_lines, catalog)
+    auto_voices = [v for v in parsed_voices if v["source"] == "auto"]
+    if auto_voices and not req.allow_auto_voices:
+        guessed = ", ".join(f"{v['speaker']} -> {voice_label(v)}" for v in auto_voices)
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"These speakers didn't match any voice, so one was picked for them: {guessed}. "
+                f"Add \"VOICE ID: <id>\" for them in the script, or confirm the picked voices."
+            ),
+        )
 
     async def event_stream() -> AsyncIterator[str]:
         loop = asyncio.get_running_loop()
@@ -307,28 +400,45 @@ async def generate_endpoint(req: GenerateRequest) -> StreamingResponse:
 
         def run_pipeline() -> None:
             try:
-                voices_map = {l.speaker: l.voice_id for l in lines}
+                client = ElevenLabs(api_key=api_key, timeout=45.0)
+                cache_dir = get_scoped_cache_dir(api_key)
+
+                # Look up every voice BEFORE spending credits: stops with a clear message when a
+                # voice isn't in this account, and gives each speaker its real voice name.
+                emit("status", {"stage": "checking", "message": "Checking your voices on ElevenLabs..."})
+                voice_infos = check_script_voices(client, lines)
+                if cancel_event.is_set():
+                    return
+                for line in lines:
+                    info = voice_infos.get(line.voice_id)
+                    if info is not None and info.name:
+                        line.voice_name = info.name
+                        line.voice_category = info.category
+
+                # At normal ElevenLabs speed no settings are sent, so each voice uses its own
+                # saved settings - the same as generating it on the ElevenLabs website.
+                settings_by_voice = {
+                    vid: build_voice_settings(req.model_id, info.settings, native_speed)
+                    for vid, info in voice_infos.items()
+                }
+                settings_key_by_voice = {
+                    vid: settings_fingerprint(info.settings) for vid, info in voice_infos.items()
+                }
+
+                voices_used, _ = summarize_voices(lines)
                 emit(
                     "status",
                     {
                         "stage": "starting",
-                        "message": f"Parsed {len(lines)} lines across {len(voices_map)} voice(s). Generating audio...",
+                        "message": (
+                            f"Generating {len(lines)} block(s) with "
+                            + ", ".join(f"{v['speaker']} = {voice_label(v)}" for v in voices_used)
+                            + "..."
+                        ),
                         "total_lines": len(lines),
-                        "voices": [
-                            {"speaker": s, "voice_id": v} for s, v in voices_map.items()
-                        ],
+                        "voices": voices_used,
                     },
                 )
-
-                client = ElevenLabs(api_key=api_key, timeout=45.0)
-                cache_dir = get_scoped_cache_dir(api_key)
-
-                # Pre-fetch each unique voice's saved ElevenLabs settings once with native speed
-                settings_cache = {}
-                for vid in {l.voice_id for l in lines}:
-                    if cancel_event.is_set():
-                        return
-                    get_voice_settings_for_speed(client, vid, native_speed, settings_cache)
 
                 # Build per-block jobs with same-speaker context continuity
                 job_inputs: list[tuple[int, ScriptLine, str | None, str | None]] = []
@@ -352,7 +462,6 @@ async def generate_endpoint(req: GenerateRequest) -> StreamingResponse:
                     if cancel_event.is_set():
                         return None
                     idx, line, prev_text, next_text = item
-                    vs = settings_cache.get(f"{line.voice_id}:{native_speed:.3f}")
                     mp3_bytes, from_cache = generate_line_audio(
                         client=client,
                         line=line,
@@ -362,7 +471,8 @@ async def generate_endpoint(req: GenerateRequest) -> StreamingResponse:
                         previous_text=prev_text,
                         next_text=next_text,
                         native_speed=native_speed,
-                        voice_settings=vs,
+                        voice_settings=settings_by_voice.get(line.voice_id),
+                        settings_key=settings_key_by_voice.get(line.voice_id, ""),
                     )
                     if cancel_event.is_set():
                         return None
@@ -385,6 +495,7 @@ async def generate_endpoint(req: GenerateRequest) -> StreamingResponse:
                         "line_number": line.line_number,
                         "speaker": line.speaker,
                         "voice_id": line.voice_id,
+                        "voice_name": line.voice_name,
                         "text": line.text,
                         "from_cache": from_cache,
                         "raw_duration": round(raw_dur, 3),
@@ -396,10 +507,19 @@ async def generate_endpoint(req: GenerateRequest) -> StreamingResponse:
                 results: list[dict[str, Any] | None] = [None] * len(lines)
                 completed = 0
 
+                # Each voice's first block goes first, so a problem with any voice shows up
+                # before credits are spent on the rest of the script.
+                seen_voices: set[str] = set()
+                first_blocks: list[tuple[int, ScriptLine, str | None, str | None]] = []
+                other_blocks: list[tuple[int, ScriptLine, str | None, str | None]] = []
+                for item in job_inputs:
+                    (other_blocks if item[1].voice_id in seen_voices else first_blocks).append(item)
+                    seen_voices.add(item[1].voice_id)
+
                 pool = ThreadPoolExecutor(max_workers=MAX_CONCURRENT_TTS)
                 try:
                     future_map = {
-                        pool.submit(process_one, item): item[0] for item in job_inputs
+                        pool.submit(process_one, item): item[0] for item in first_blocks + other_blocks
                     }
                     for fut in as_completed(future_map):
                         if cancel_event.is_set():
@@ -416,6 +536,7 @@ async def generate_endpoint(req: GenerateRequest) -> StreamingResponse:
                                 "total": len(lines),
                                 "index": res["index"],
                                 "speaker": res["speaker"],
+                                "voice_name": res["voice_name"],
                                 "text": res["text"],
                                 "from_cache": res["from_cache"],
                                 "raw_duration": res["raw_duration"],
@@ -519,6 +640,9 @@ async def generate_endpoint(req: GenerateRequest) -> StreamingResponse:
                         "final_duration": round(final_dur, 2),
                         "silence_removed": round(total_cut, 2),
                         "speed": req.speed,
+                        "speed_mode": req.speed_mode,
+                        "model_id": req.model_id,
+                        "voices": voices_used,
                         "line_count": len(ordered_results),
                         "lines": [
                             {
@@ -527,6 +651,7 @@ async def generate_endpoint(req: GenerateRequest) -> StreamingResponse:
                                 "clip_filename": clip_files[clip_idx - 1]["filename"],
                                 "clip_url": clip_files[clip_idx - 1]["url"],
                                 "speaker": r["speaker"],
+                                "voice_name": r["voice_name"],
                                 "text": r["text"],
                                 "raw_duration": r["raw_duration"],
                                 "clean_duration": r["clean_duration"],

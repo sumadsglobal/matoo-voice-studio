@@ -13,6 +13,19 @@ i just sent you the picture - liam VOICE ID: TX3LPaxmHKxFdv7VOQHJ
 oh my gosh, hes so ugly - adam VOICE ID: pNInz6obpgDQGcFmaJgB
 guys i left his image on my profile - adam VOICE ID: pNInz6obpgDQGcFmaJgB`;
 
+  // Models that take ElevenLabs' own speed setting (refreshed from /api/models)
+  const NATIVE_SPEED_MODELS = new Set(["eleven_multilingual_v2", "eleven_flash_v2_5", "eleven_turbo_v2_5"]);
+  // Models the server makes the way the ElevenLabs website does (Dialogue, stability 0.5, similarity 1.0)
+  const WEBSITE_DIALOGUE_MODELS = new Set(["eleven_v4"]);
+  // Saved model choices from before Eleven v4 became the default are ignored once
+  const PREFS_VERSION = 3;
+  const SOURCE_LABELS = {
+    tag: "VOICE ID",
+    name: "matched by name",
+    auto: "auto-picked",
+    default: "default voice",
+  };
+
   const KEY_STORAGE = "matoo_elevenlabs_api_key";
   const PREFS_STORAGE = "matoo_studio_prefs_v2";
   const SCRIPT_STORAGE = "matoo_last_script_v1";
@@ -64,6 +77,9 @@ guys i left his image on my profile - adam VOICE ID: pNInz6obpgDQGcFmaJgB`;
   const speedPresets = document.getElementById("speedPresets");
   const defaultVoiceSelect = document.getElementById("defaultVoiceSelect");
   const modelSelect = document.getElementById("modelSelect");
+  const modelHelp = document.getElementById("modelHelp");
+  const speedModeSelect = document.getElementById("speedModeSelect");
+  const speedModeHelp = document.getElementById("speedModeHelp");
   const mergeSameSpeakerCheckbox = document.getElementById("mergeSameSpeakerCheckbox");
   const useCacheCheckbox = document.getElementById("useCacheCheckbox");
   const silenceDbInput = document.getElementById("silenceDbInput");
@@ -75,6 +91,10 @@ guys i left his image on my profile - adam VOICE ID: pNInz6obpgDQGcFmaJgB`;
   // Generation & progress
   const generateBtn = document.getElementById("generateBtn");
   const generateError = document.getElementById("generateError");
+  const confirmBox = document.getElementById("confirmBox");
+  const confirmText = document.getElementById("confirmText");
+  const confirmGoBtn = document.getElementById("confirmGoBtn");
+  const confirmCancelBtn = document.getElementById("confirmCancelBtn");
   const progressSection = document.getElementById("progressSection");
   const progressMessage = document.getElementById("progressMessage");
   const progressPercent = document.getElementById("progressPercent");
@@ -98,6 +118,7 @@ guys i left his image on my profile - adam VOICE ID: pNInz6obpgDQGcFmaJgB`;
   const totalTimeLabel = document.getElementById("totalTimeLabel");
   const audioPlayer = document.getElementById("audioPlayer");
   const resultBreakdown = document.getElementById("resultBreakdown");
+  const resultVoices = document.getElementById("resultVoices");
 
   // State
   let savedApiKey = (localStorage.getItem(KEY_STORAGE) || "").trim();
@@ -108,11 +129,27 @@ guys i left his image on my profile - adam VOICE ID: pNInz6obpgDQGcFmaJgB`;
   let activeClipBtn = null;
   let waveformPeaks = [];
   let parseTimer = null;
+  let parseSeq = 0;
   let rafId = null;
 
   // -------------------------------------------------------------------------
   // Permanent API Key & Preferences Persistence
   // -------------------------------------------------------------------------
+  function formatApiError(detail, status) {
+    if (typeof detail === "string" && detail) return detail;
+    if (Array.isArray(detail) && detail.length) {
+      return detail
+        .map((d) => {
+          const field = Array.isArray(d?.loc) ? d.loc.filter((part) => part !== "body").join(".") : "";
+          const msg = d?.msg || JSON.stringify(d);
+          return field ? `${field}: ${msg}` : msg;
+        })
+        .join("\n");
+    }
+    if (detail && typeof detail === "object" && detail.message) return String(detail.message);
+    return `Server error (${status})`;
+  }
+
   function maskKey(k) {
     if (!k) return "";
     if (k.length <= 10) return "Saved";
@@ -164,7 +201,7 @@ guys i left his image on my profile - adam VOICE ID: pNInz6obpgDQGcFmaJgB`;
       });
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok) {
-        throw new Error(data.detail || "Invalid ElevenLabs API key.");
+        throw new Error(formatApiError(data.detail, resp.status) || "Invalid ElevenLabs API key.");
       }
 
       persistKeyForever(key);
@@ -174,6 +211,7 @@ guys i left his image on my profile - adam VOICE ID: pNInz6obpgDQGcFmaJgB`;
       populateDefaultVoiceOptions();
       renderVoices(voiceSearchInput.value);
       scheduleParse(true);
+      fetchModels();
       return true;
     } catch (err) {
       errEl.textContent = err.message || String(err);
@@ -245,19 +283,46 @@ guys i left his image on my profile - adam VOICE ID: pNInz6obpgDQGcFmaJgB`;
     };
   }
 
-  function getVoiceCatalogMap() {
+  function getVoiceCatalog() {
     if (!loadedVoices.length) return null;
-    const map = {};
-    for (const v of loadedVoices) {
-      if (v.name && v.voice_id) {
-        map[v.name] = v.voice_id;
-        const shortName = v.name.split("-")[0].trim();
-        if (shortName && !map[shortName]) {
-          map[shortName] = v.voice_id;
-        }
+    return loadedVoices
+      .filter((v) => v.name && v.voice_id)
+      .map((v) => ({ name: v.name, voice_id: v.voice_id, category: v.category || null }));
+  }
+
+  // Replace the built-in model list with the models this account can actually use
+  async function fetchModels() {
+    if (!savedApiKey) return;
+    try {
+      const resp = await fetch("/api/models", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ api_key: savedApiKey }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || !Array.isArray(data.models) || !data.models.length) return;
+
+      const current = modelSelect.value;
+      const stored = storedModel(readPrefs());
+      modelSelect.innerHTML = "";
+      for (const m of data.models) {
+        if (m.native_speed) NATIVE_SPEED_MODELS.add(m.model_id);
+        else NATIVE_SPEED_MODELS.delete(m.model_id);
+        if (m.website_dialogue) WEBSITE_DIALOGUE_MODELS.add(m.model_id);
+        else WEBSITE_DIALOGUE_MODELS.delete(m.model_id);
+        const opt = document.createElement("option");
+        opt.value = m.model_id;
+        opt.textContent = m.name || m.model_id;
+        opt.title = m.model_id;
+        modelSelect.appendChild(opt);
       }
+      const ids = [...modelSelect.options].map((o) => o.value);
+      const pick = [stored, current, data.default_model_id].find((id) => id && ids.includes(id));
+      if (pick) modelSelect.value = pick;
+      updateSpeedHelp();
+    } catch {
+      // Keep the built-in model list
     }
-    return map;
   }
 
   function populateDefaultVoiceOptions() {
@@ -288,9 +353,11 @@ guys i left his image on my profile - adam VOICE ID: pNInz6obpgDQGcFmaJgB`;
       localStorage.setItem(
         PREFS_STORAGE,
         JSON.stringify({
+          prefsVersion: PREFS_VERSION,
           speed: Number(speedSlider.value),
           defaultVoiceId: defaultVoiceSelect.value,
           model: modelSelect.value,
+          speedMode: speedModeSelect.value,
           mergeSameSpeaker: mergeSameSpeakerCheckbox.checked,
           speakerGap: Number(speakerGapInput.value),
           lineGap: Number(lineGapInput.value),
@@ -305,6 +372,18 @@ guys i left his image on my profile - adam VOICE ID: pNInz6obpgDQGcFmaJgB`;
     }
   }
 
+  function storedModel(p) {
+    return p && p.prefsVersion >= PREFS_VERSION ? p.model : null;
+  }
+
+  function readPrefs() {
+    try {
+      return JSON.parse(localStorage.getItem(PREFS_STORAGE) || "{}") || {};
+    } catch {
+      return {};
+    }
+  }
+
   function restorePrefs() {
     try {
       const raw = localStorage.getItem(PREFS_STORAGE);
@@ -314,7 +393,9 @@ guys i left his image on my profile - adam VOICE ID: pNInz6obpgDQGcFmaJgB`;
       if (p.defaultVoiceId && [...defaultVoiceSelect.options].some((o) => o.value === p.defaultVoiceId)) {
         defaultVoiceSelect.value = p.defaultVoiceId;
       }
-      if (p.model) modelSelect.value = p.model;
+      const model = storedModel(p);
+      if (model && [...modelSelect.options].some((o) => o.value === model)) modelSelect.value = model;
+      if (p.speedMode === "after" || p.speedMode === "native") speedModeSelect.value = p.speedMode;
       if (typeof p.mergeSameSpeaker === "boolean") mergeSameSpeakerCheckbox.checked = p.mergeSameSpeaker;
       if (typeof p.speakerGap === "number") speakerGapInput.value = String(p.speakerGap);
       if (typeof p.lineGap === "number") lineGapInput.value = String(p.lineGap);
@@ -337,7 +418,18 @@ guys i left his image on my profile - adam VOICE ID: pNInz6obpgDQGcFmaJgB`;
     scheduleParse(true);
   });
 
-  [modelSelect, speakerGapInput, lineGapInput, minSilenceInput, silenceDbInput, crossfadeInput, useCacheCheckbox].forEach((el) =>
+  modelSelect.addEventListener("change", () => {
+    savePrefs();
+    updateSpeedHelp();
+    scheduleParse(true);
+  });
+
+  speedModeSelect.addEventListener("change", () => {
+    savePrefs();
+    updateSpeedHelp();
+  });
+
+  [speakerGapInput, lineGapInput, minSilenceInput, silenceDbInput, crossfadeInput, useCacheCheckbox].forEach((el) =>
     el.addEventListener("change", savePrefs)
   );
 
@@ -362,7 +454,7 @@ guys i left his image on my profile - adam VOICE ID: pNInz6obpgDQGcFmaJgB`;
         body: JSON.stringify({ api_key: savedApiKey }),
       });
       const data = await resp.json().catch(() => ({}));
-      if (!resp.ok) throw new Error(data.detail || "Failed to load voices.");
+      if (!resp.ok) throw new Error(formatApiError(data.detail, resp.status));
 
       loadedVoices = data.voices || [];
       voiceCountTag.textContent = String(loadedVoices.length);
@@ -538,6 +630,7 @@ guys i left his image on my profile - adam VOICE ID: pNInz6obpgDQGcFmaJgB`;
 
   scriptTextarea.addEventListener("input", () => {
     persistScriptDraft();
+    hideConfirm();
     scheduleParse(false);
   });
 
@@ -554,6 +647,7 @@ guys i left his image on my profile - adam VOICE ID: pNInz6obpgDQGcFmaJgB`;
   async function runParsePreview() {
     const text = scriptTextarea.value;
     if (!text.trim()) return;
+    const seq = ++parseSeq;
 
     try {
       const defVoice = getDefaultVoiceInfo();
@@ -564,35 +658,59 @@ guys i left his image on my profile - adam VOICE ID: pNInz6obpgDQGcFmaJgB`;
           script_text: text,
           default_voice_id: defVoice.voice_id,
           default_speaker: defVoice.speaker,
-          voice_catalog: getVoiceCatalogMap(),
+          voice_catalog: getVoiceCatalog(),
           merge_same_speaker: mergeSameSpeakerCheckbox.checked,
+          model_id: modelSelect.value,
         }),
       });
-      const data = await resp.json();
+      const data = await resp.json().catch(() => ({}));
+      if (seq !== parseSeq) return; // A newer edit is already being checked
 
-      if (!data.ok) {
+      if (!resp.ok || !data.ok) {
         parseStatus.className = "sheet-footer err";
-        parseStatus.textContent = data.error;
+        parseStatus.textContent = data.error || formatApiError(data.detail, resp.status);
         return;
       }
-
-      const tags = data.voices
-        .map((v) => `<span class="speaker-tag">${escapeHtml(v.speaker)}</span>`)
-        .join("");
-
-      const blockNote =
-        data.block_count && data.block_count !== data.line_count
-          ? ` &rarr; <strong>${data.block_count}</strong> turns`
-          : "";
-
-      parseStatus.className = "sheet-footer";
-      parseStatus.innerHTML = `
-        <span><strong>${data.line_count}</strong> lines${blockNote} &middot; <span class="mono">${data.char_count}</span> chars</span>
-        <div class="speaker-tags">${tags}</div>
-      `;
+      renderParseStatus(data);
     } catch {
       // Ignore transient parse failures
     }
+  }
+
+  function renderParseStatus(data) {
+    const blockNote =
+      data.block_count && data.block_count !== data.line_count
+        ? ` &rarr; <strong>${data.block_count}</strong> turns`
+        : "";
+
+    const rows = (data.voices || [])
+      .map((v) => {
+        const missing = v.in_account === false;
+        const warn = missing || v.source === "auto";
+        const tag = missing ? "not in your account" : SOURCE_LABELS[v.source] || v.source;
+        const name = v.voice_name || v.voice_id;
+        return `
+          <div class="vmap-row${warn ? " warn" : ""}">
+            <span class="vmap-spk">${escapeHtml(v.speaker)}</span>
+            <span class="vmap-arrow">&rarr;</span>
+            <span class="vmap-voice" title="${escapeHtml(`${name} (${v.voice_id})`)}">${escapeHtml(name)}</span>
+            <span class="vmap-src">${escapeHtml(tag)}</span>
+          </div>`;
+      })
+      .join("");
+
+    const warnings = (data.warnings || []).map((w) => `<li>${escapeHtml(w)}</li>`).join("");
+    const keyHint = data.catalog_loaded
+      ? ""
+      : `<span class="muted">Connect your API key so speaker names match your own voices.</span>`;
+
+    parseStatus.className = "sheet-footer";
+    parseStatus.innerHTML = `
+      <span><strong>${data.line_count}</strong> lines${blockNote} &middot; <span class="mono">${data.char_count}</span> chars</span>
+      ${keyHint}
+      <div class="vmap">${rows}</div>
+      ${warnings ? `<ul class="parse-warnings">${warnings}</ul>` : ""}
+    `;
   }
 
   // -------------------------------------------------------------------------
@@ -602,7 +720,7 @@ guys i left his image on my profile - adam VOICE ID: pNInz6obpgDQGcFmaJgB`;
     const num = Math.max(0.5, Math.min(2.5, Number(val) || 1.2));
     speedSlider.value = String(num);
     speedValueLabel.textContent = `${num.toFixed(2)}x`;
-    const labelNum = num % 0.1 === 0 ? num.toFixed(1) : num.toFixed(2);
+    const labelNum = Math.abs(num * 10 - Math.round(num * 10)) < 1e-6 ? num.toFixed(1) : num.toFixed(2);
     generateBtn.querySelector(".btn-label").textContent = `Generate ${labelNum}x Audio`;
 
     speedPresets.querySelectorAll(".seg-btn").forEach((btn) => {
@@ -610,6 +728,24 @@ guys i left his image on my profile - adam VOICE ID: pNInz6obpgDQGcFmaJgB`;
     });
 
     if (shouldSave) savePrefs();
+  }
+
+  function updateSpeedHelp() {
+    const websiteDialogue = WEBSITE_DIALOGUE_MODELS.has(modelSelect.value);
+    modelHelp.textContent = websiteDialogue
+      ? "Made the same way as on the ElevenLabs website: one line at a time with Dialogue, stability 0.5, similarity 1.0."
+      : "Use the same model you pick on the ElevenLabs website, or the voices won't sound the same.";
+    if (speedModeSelect.value !== "native") {
+      speedModeHelp.textContent = websiteDialogue
+        ? "ElevenLabs reads at normal speed, like the website. Then it's sped up without changing pitch."
+        : "ElevenLabs reads at normal speed with each voice's own settings, like the website. Then it's sped up without changing pitch.";
+    } else if (NATIVE_SPEED_MODELS.has(modelSelect.value)) {
+      speedModeHelp.textContent =
+        "ElevenLabs reads faster itself (up to 1.2x); anything above that is sped up afterwards. This changes the delivery a little.";
+    } else {
+      speedModeHelp.textContent =
+        "This model has no speed setting, so the speed-up is done after generation instead.";
+    }
   }
 
   speedSlider.addEventListener("input", () => setSpeed(speedSlider.value));
@@ -621,8 +757,26 @@ guys i left his image on my profile - adam VOICE ID: pNInz6obpgDQGcFmaJgB`;
   // -------------------------------------------------------------------------
   // Generation (SSE)
   // -------------------------------------------------------------------------
-  generateBtn.addEventListener("click", async () => {
+  function showConfirm(message) {
+    confirmText.textContent = message;
+    confirmBox.classList.remove("hidden");
+  }
+
+  function hideConfirm() {
+    confirmBox.classList.add("hidden");
+  }
+
+  confirmGoBtn.addEventListener("click", () => {
+    hideConfirm();
+    startGeneration(true);
+  });
+  confirmCancelBtn.addEventListener("click", hideConfirm);
+
+  generateBtn.addEventListener("click", () => startGeneration(false));
+
+  async function startGeneration(allowAutoVoices) {
     generateError.classList.add("hidden");
+    hideConfirm();
 
     if (!savedApiKey) {
       openKeyModal();
@@ -647,9 +801,11 @@ guys i left his image on my profile - adam VOICE ID: pNInz6obpgDQGcFmaJgB`;
       model_id: modelSelect.value,
       default_voice_id: defVoice.voice_id,
       default_speaker: defVoice.speaker,
-      voice_catalog: getVoiceCatalogMap(),
+      voice_catalog: getVoiceCatalog(),
       merge_same_speaker: mergeSameSpeakerCheckbox.checked,
+      allow_auto_voices: allowAutoVoices,
       speed: Number(speedSlider.value),
+      speed_mode: speedModeSelect.value,
       silence_db: Number(silenceDbInput.value),
       min_silence_ms: Number(minSilenceInput.value),
       line_gap_ms: Number(lineGapInput.value),
@@ -667,7 +823,14 @@ guys i left his image on my profile - adam VOICE ID: pNInz6obpgDQGcFmaJgB`;
 
       if (!resp.ok) {
         const errData = await resp.json().catch(() => ({}));
-        throw new Error(errData.detail || `Server error (${resp.status})`);
+        const message = formatApiError(errData.detail, resp.status);
+        if (resp.status === 409 && !allowAutoVoices) {
+          // Some speakers matched no voice: nothing was generated, ask before using picked voices
+          progressSection.classList.add("hidden");
+          showConfirm(message);
+          return;
+        }
+        throw new Error(message);
       }
 
       const reader = resp.body.getReader();
@@ -699,11 +862,12 @@ guys i left his image on my profile - adam VOICE ID: pNInz6obpgDQGcFmaJgB`;
     } finally {
       setBusy(false);
     }
-  });
+  }
 
   function handleSseEvent(eventName, data) {
     if (eventName === "status") {
-      if (data.stage === "starting") updateProgress(10, data.message);
+      if (data.stage === "checking") updateProgress(6, data.message);
+      else if (data.stage === "starting") updateProgress(10, data.message);
       else if (data.stage === "stitching") updateProgress(92, data.message);
     } else if (eventName === "line_done") {
       const pct = Math.round(12 + (data.completed / Math.max(1, data.total)) * 76);
@@ -711,7 +875,9 @@ guys i left his image on my profile - adam VOICE ID: pNInz6obpgDQGcFmaJgB`;
       const row = document.createElement("div");
       row.className = "feed-row";
       row.innerHTML = `
-        <span>#${String(data.index + 1).padStart(2, "0")} ${escapeHtml(data.speaker)}</span>
+        <span>#${String(data.index + 1).padStart(2, "0")} ${escapeHtml(data.speaker)}${
+          data.voice_name ? ` &middot; ${escapeHtml(data.voice_name)}` : ""
+        }</span>
         <span class="mono">${data.clean_duration.toFixed(2)}s (-${data.silence_cut.toFixed(2)}s)</span>
       `;
       lineProgressList.appendChild(row);
@@ -720,6 +886,7 @@ guys i left his image on my profile - adam VOICE ID: pNInz6obpgDQGcFmaJgB`;
       updateProgress(100, "Done");
       renderResult(data);
     } else if (eventName === "error") {
+      progressMessage.textContent = "Stopped";
       showGenerateError(data.message || "Generation failed.");
     }
   }
@@ -754,6 +921,19 @@ guys i left his image on my profile - adam VOICE ID: pNInz6obpgDQGcFmaJgB`;
     statSpeed.textContent = `${Number(data.speed).toFixed(2)}x`;
     statLines.textContent = String(data.line_count);
 
+    const usedVoices = (data.voices || [])
+      .map(
+        (v) =>
+          `<span><strong>${escapeHtml(v.speaker)}</strong> = ${escapeHtml(v.voice_name || v.voice_id)}</span>`
+      )
+      .join("");
+    resultVoices.innerHTML = usedVoices
+      ? `${usedVoices}<span class="muted">${escapeHtml(data.model_id || "")}${
+          data.speed_mode === "native" ? " &middot; ElevenLabs speed" : ""
+        }</span>`
+      : "";
+    resultVoices.classList.toggle("hidden", !usedVoices);
+
     downloadMp3Btn.href = `${data.mp3_url}?download=1`;
     downloadMp3Btn.download = `${data.filename_base}.mp3`;
     downloadWavBtn.href = `${data.wav_url}?download=1`;
@@ -769,7 +949,7 @@ guys i left his image on my profile - adam VOICE ID: pNInz6obpgDQGcFmaJgB`;
       const num = String(item.clip_index ?? item.index + 1).padStart(2, "0");
       row.innerHTML = `
         <span class="clip-idx">${num}</span>
-        <span class="clip-spk" title="${escapeHtml(item.speaker)}">${escapeHtml(item.speaker)}</span>
+        <span class="clip-spk" title="${escapeHtml(item.voice_name ? `${item.speaker} = ${item.voice_name}` : item.speaker)}">${escapeHtml(item.speaker)}</span>
         <span class="clip-text" title="${escapeHtml(item.text)}">${escapeHtml(item.text)}</span>
         <span class="clip-dur">${item.clean_duration.toFixed(2)}s (-${item.silence_cut.toFixed(2)}s)</span>
         <div class="clip-btns">
@@ -964,6 +1144,7 @@ guys i left his image on my profile - adam VOICE ID: pNInz6obpgDQGcFmaJgB`;
   updateApiKeyUI();
   setSpeed(1.2, false);
   restorePrefs();
+  updateSpeedHelp();
 
   const savedDraft = localStorage.getItem(SCRIPT_STORAGE);
   if (savedDraft) {
@@ -974,5 +1155,6 @@ guys i left his image on my profile - adam VOICE ID: pNInz6obpgDQGcFmaJgB`;
   // Silently preload voice count if key is already saved
   if (savedApiKey) {
     fetchVoices();
+    fetchModels();
   }
 })();

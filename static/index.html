@@ -70,7 +70,7 @@
             <span id="filenameTag" class="file-tag">script.txt</span>
           </div>
           <div class="sheet-bar-right">
-            <button id="loadExampleBtn" class="text-btn" type="button">Load example</button>
+            <button id="loadExampleBtn" class="text-btn" type="button" title="A short example script that uses ElevenLabs' standard Adam and Liam voices">Load example</button>
             <span class="bar-dot">&middot;</span>
             <label class="text-btn upload-label">
               Upload .txt
@@ -143,6 +143,8 @@
           <audio id="audioPlayer" preload="auto"></audio>
         </div>
 
+        <div id="resultVoices" class="result-voices hidden"></div>
+
         <!-- Separate Line Clips Table -->
         <div class="clips-section">
           <div class="clips-header">
@@ -170,7 +172,12 @@
             <button type="button" class="seg-btn" data-speed="1.5">1.5</button>
           </div>
           <input id="speedSlider" class="range-input" type="range" min="0.8" max="1.6" step="0.05" value="1.2" />
-          <p class="helper-text">Native ElevenLabs speed up to 1.2x (zero stretch artifacts).</p>
+          <label for="speedModeSelect" class="mini-label">Speed-up method</label>
+          <select id="speedModeSelect" class="select-input tight">
+            <option value="after" selected>After generation (sounds like the website)</option>
+            <option value="native">ElevenLabs speed setting (max 1.2x)</option>
+          </select>
+          <p id="speedModeHelp" class="helper-text">ElevenLabs reads at normal speed with each voice's own settings, like the website. Then it's sped up without changing pitch.</p>
         </div>
 
         <div class="inspector-group">
@@ -189,10 +196,14 @@
         <div class="inspector-group">
           <label for="modelSelect" class="section-label">MODEL</label>
           <select id="modelSelect" class="select-input">
-            <option value="eleven_multilingual_v2" selected>eleven_multilingual_v2</option>
-            <option value="eleven_flash_v2_5">eleven_flash_v2_5 (Fast)</option>
-            <option value="eleven_turbo_v2_5">eleven_turbo_v2_5</option>
+            <option value="eleven_v4" selected>Eleven v4</option>
+            <option value="eleven_v4_turbo">Eleven v4 Turbo</option>
+            <option value="eleven_v3">Eleven v3</option>
+            <option value="eleven_multilingual_v2">Eleven Multilingual v2</option>
+            <option value="eleven_flash_v2_5">Eleven Flash v2.5</option>
+            <option value="eleven_turbo_v2_5">Eleven Turbo v2.5</option>
           </select>
+          <p id="modelHelp" class="helper-text">Use the same model you pick on the ElevenLabs website, or the voices won't sound the same.</p>
         </div>
 
         <div class="inspector-group">
@@ -236,6 +247,14 @@
             <span class="btn-label">Generate 1.2x Audio</span>
           </button>
 
+          <div id="confirmBox" class="confirm-box hidden" role="alert">
+            <p id="confirmText"></p>
+            <div class="confirm-actions">
+              <button id="confirmGoBtn" class="btn btn-ink btn-sm" type="button">Use these voices</button>
+              <button id="confirmCancelBtn" class="btn btn-outline btn-sm" type="button">Cancel</button>
+            </div>
+          </div>
+
           <div id="generateError" class="inline-err hidden"></div>
 
           <div id="progressSection" class="progress-box hidden">
@@ -252,7 +271,7 @@
       </div>
 
       <p class="side-footnote">
-        Files auto-delete from the server after 30 minutes. Your API key stays exclusively in your browser.
+        Files auto-delete from the server after 30 minutes. Your API key is saved only in this browser and sent with each request; the server never stores it.
       </p>
     </aside>
   </main>
