@@ -62,6 +62,7 @@ guys i left his image on my profile - adam VOICE ID: pNInz6obpgDQGcFmaJgB`;
   const speedSlider = document.getElementById("speedSlider");
   const speedValueLabel = document.getElementById("speedValueLabel");
   const speedPresets = document.getElementById("speedPresets");
+  const defaultVoiceSelect = document.getElementById("defaultVoiceSelect");
   const modelSelect = document.getElementById("modelSelect");
   const useCacheCheckbox = document.getElementById("useCacheCheckbox");
   const silenceDbInput = document.getElementById("silenceDbInput");
@@ -168,7 +169,9 @@ guys i left his image on my profile - adam VOICE ID: pNInz6obpgDQGcFmaJgB`;
       loadedVoices = data.voices || [];
       voiceCountTag.textContent = String(loadedVoices.length);
       voiceCountTag.classList.remove("hidden");
+      populateDefaultVoiceOptions();
       renderVoices(voiceSearchInput.value);
+      scheduleParse(true);
       return true;
     } catch (err) {
       errEl.textContent = err.message || String(err);
@@ -231,13 +234,60 @@ guys i left his image on my profile - adam VOICE ID: pNInz6obpgDQGcFmaJgB`;
     closeKeyModal();
   });
 
-  // Save/restore user preferences (speed, model, silence settings)
+  // Save/restore user preferences (speed, default voice, model, silence settings)
+  function getDefaultVoiceInfo() {
+    const opt = defaultVoiceSelect.selectedOptions?.[0];
+    return {
+      voice_id: defaultVoiceSelect.value || "pNInz6obpgDQGcFmaJgB",
+      speaker: opt?.dataset?.name || "adam",
+    };
+  }
+
+  function getVoiceCatalogMap() {
+    if (!loadedVoices.length) return null;
+    const map = {};
+    for (const v of loadedVoices) {
+      if (v.name && v.voice_id) {
+        map[v.name] = v.voice_id;
+        const shortName = v.name.split("-")[0].trim();
+        if (shortName && !map[shortName]) {
+          map[shortName] = v.voice_id;
+        }
+      }
+    }
+    return map;
+  }
+
+  function populateDefaultVoiceOptions() {
+    if (!loadedVoices.length) return;
+    const savedRaw = localStorage.getItem(PREFS_STORAGE);
+    let savedVoice = null;
+    try {
+      savedVoice = savedRaw ? JSON.parse(savedRaw).defaultVoiceId : null;
+    } catch {
+      savedVoice = null;
+    }
+    const prevVal = savedVoice || defaultVoiceSelect.value;
+    defaultVoiceSelect.innerHTML = "";
+    for (const v of loadedVoices) {
+      const opt = document.createElement("option");
+      opt.value = v.voice_id;
+      opt.dataset.name = v.name.split("-")[0].trim().toLowerCase() || "voice";
+      opt.textContent = `${v.name} (${v.category})`;
+      defaultVoiceSelect.appendChild(opt);
+    }
+    if ([...defaultVoiceSelect.options].some((o) => o.value === prevVal)) {
+      defaultVoiceSelect.value = prevVal;
+    }
+  }
+
   function savePrefs() {
     try {
       localStorage.setItem(
         PREFS_STORAGE,
         JSON.stringify({
           speed: Number(speedSlider.value),
+          defaultVoiceId: defaultVoiceSelect.value,
           model: modelSelect.value,
           lineGap: Number(lineGapInput.value),
           minSilence: Number(minSilenceInput.value),
@@ -257,6 +307,9 @@ guys i left his image on my profile - adam VOICE ID: pNInz6obpgDQGcFmaJgB`;
       if (!raw) return;
       const p = JSON.parse(raw);
       if (p.speed) setSpeed(p.speed, false);
+      if (p.defaultVoiceId && [...defaultVoiceSelect.options].some((o) => o.value === p.defaultVoiceId)) {
+        defaultVoiceSelect.value = p.defaultVoiceId;
+      }
       if (p.model) modelSelect.value = p.model;
       if (typeof p.lineGap === "number") lineGapInput.value = String(p.lineGap);
       if (typeof p.minSilence === "number") minSilenceInput.value = String(p.minSilence);
@@ -267,6 +320,11 @@ guys i left his image on my profile - adam VOICE ID: pNInz6obpgDQGcFmaJgB`;
       // Ignore malformed stored prefs
     }
   }
+
+  defaultVoiceSelect.addEventListener("change", () => {
+    savePrefs();
+    scheduleParse(true);
+  });
 
   [modelSelect, lineGapInput, minSilenceInput, silenceDbInput, crossfadeInput, useCacheCheckbox].forEach((el) =>
     el.addEventListener("change", savePrefs)
@@ -298,7 +356,9 @@ guys i left his image on my profile - adam VOICE ID: pNInz6obpgDQGcFmaJgB`;
       loadedVoices = data.voices || [];
       voiceCountTag.textContent = String(loadedVoices.length);
       voiceCountTag.classList.remove("hidden");
+      populateDefaultVoiceOptions();
       renderVoices(voiceSearchInput.value);
+      scheduleParse(true);
     } catch (err) {
       voicesError.textContent = err.message || String(err);
       voicesError.classList.remove("hidden");
@@ -474,7 +534,7 @@ guys i left his image on my profile - adam VOICE ID: pNInz6obpgDQGcFmaJgB`;
     clearTimeout(parseTimer);
     if (!scriptTextarea.value.trim()) {
       parseStatus.className = "sheet-footer";
-      parseStatus.innerHTML = `<span class="muted">Format: dialogue - speaker VOICE ID: &lt;id&gt;</span>`;
+      parseStatus.innerHTML = `<span class="muted">Accepts plain text, speaker: line, line - speaker, or VOICE ID tags.</span>`;
       return;
     }
     parseTimer = setTimeout(runParsePreview, immediate ? 0 : 220);
@@ -485,10 +545,16 @@ guys i left his image on my profile - adam VOICE ID: pNInz6obpgDQGcFmaJgB`;
     if (!text.trim()) return;
 
     try {
+      const defVoice = getDefaultVoiceInfo();
       const resp = await fetch("/api/parse", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ script_text: text }),
+        body: JSON.stringify({
+          script_text: text,
+          default_voice_id: defVoice.voice_id,
+          default_speaker: defVoice.speaker,
+          voice_catalog: getVoiceCatalogMap(),
+        }),
       });
       const data = await resp.json();
 
@@ -556,11 +622,15 @@ guys i left his image on my profile - adam VOICE ID: pNInz6obpgDQGcFmaJgB`;
     lineProgressList.innerHTML = "";
     updateProgress(4, "Validating script...");
 
+    const defVoice = getDefaultVoiceInfo();
     const payload = {
       api_key: savedApiKey,
       script_text: scriptText,
       filename: currentFilename,
       model_id: modelSelect.value,
+      default_voice_id: defVoice.voice_id,
+      default_speaker: defVoice.speaker,
+      voice_catalog: getVoiceCatalogMap(),
       speed: Number(speedSlider.value),
       silence_db: Number(silenceDbInput.value),
       min_silence_ms: Number(minSilenceInput.value),

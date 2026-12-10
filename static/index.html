@@ -86,7 +86,7 @@
             id="scriptTextarea"
             rows="13"
             spellcheck="false"
-            placeholder="Paste lines or drop a .txt file here&#10;&#10;hey, whos the ugliest person in your house - adam VOICE ID: pNInz6obpgDQGcFmaJgB&#10;its definitely my sister, shes so ugly - liam VOICE ID: TX3LPaxmHKxFdv7VOQHJ"
+            placeholder="Paste any script format or drop a .txt file here&#10;&#10;Works with any style:&#10;• Plain text (uses Default Voice)&#10;• adam: hey, whos the ugliest person in your house&#10;• hey there - adam VOICE ID: pNInz6obpgDQGcFmaJgB&#10;• its definitely my sister | liam"
           ></textarea>
           <div id="dropOverlay" class="drop-overlay hidden">
             <span>Drop .txt file to load script</span>
@@ -94,7 +94,7 @@
         </div>
 
         <div id="parseStatus" class="sheet-footer">
-          <span class="muted">Format: dialogue - speaker VOICE ID: &lt;id&gt;</span>
+          <span class="muted">Accepts plain text, speaker: line, line - speaker, or VOICE ID tags.</span>
         </div>
       </div>
 
@@ -171,6 +171,19 @@
           </div>
           <input id="speedSlider" class="range-input" type="range" min="0.8" max="1.6" step="0.05" value="1.2" />
           <p class="helper-text">Pitch-preserved FFmpeg time-stretch applied to every voice.</p>
+        </div>
+
+        <div class="inspector-group">
+          <label for="defaultVoiceSelect" class="section-label">DEFAULT VOICE</label>
+          <select id="defaultVoiceSelect" class="select-input">
+            <option value="pNInz6obpgDQGcFmaJgB" data-name="adam" selected>Adam — Premade (Default)</option>
+            <option value="TX3LPaxmHKxFdv7VOQHJ" data-name="liam">Liam — Premade</option>
+            <option value="IKne3meq5aSn9XLyUdCD" data-name="charlie">Charlie — Premade</option>
+            <option value="EXAVITQu4vr4xnSDxMaL" data-name="sarah">Sarah — Premade</option>
+            <option value="iP95p4xoKVk53GoZ742B" data-name="chris">Chris — Premade</option>
+            <option value="cgSgspJ2msm6clMCkdW9" data-name="jessica">Jessica — Premade</option>
+          </select>
+          <p class="helper-text">Used automatically for lines with no speaker or Voice ID.</p>
         </div>
 
         <div class="inspector-group">

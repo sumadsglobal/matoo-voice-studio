@@ -39,6 +39,8 @@ from generate_voiceover import (
     DEFAULT_MODEL_ID,
     DEFAULT_SILENCE_DB,
     DEFAULT_SPEED,
+    DEFAULT_VOICE_ID,
+    DEFAULT_VOICE_NAME,
     SAMPLE_RATE,
     ScriptLine,
     crossfade_concat,
@@ -89,6 +91,9 @@ class VoicesRequest(BaseModel):
 
 class ParseRequest(BaseModel):
     script_text: str = Field(..., min_length=1)
+    default_voice_id: str = Field(default=DEFAULT_VOICE_ID)
+    default_speaker: str = Field(default=DEFAULT_VOICE_NAME)
+    voice_catalog: dict[str, str] | None = Field(default=None)
 
 
 class GenerateRequest(BaseModel):
@@ -96,6 +101,9 @@ class GenerateRequest(BaseModel):
     script_text: str = Field(..., min_length=1)
     filename: str = Field(default="voiceover", max_length=80)
     model_id: str = Field(default=DEFAULT_MODEL_ID)
+    default_voice_id: str = Field(default=DEFAULT_VOICE_ID)
+    default_speaker: str = Field(default=DEFAULT_VOICE_NAME)
+    voice_catalog: dict[str, str] | None = Field(default=None)
     speed: float = Field(default=DEFAULT_SPEED, ge=0.5, le=2.5)
     silence_db: float = Field(default=DEFAULT_SILENCE_DB, ge=-60.0, le=-15.0)
     min_silence_ms: float = Field(default=DEFAULT_MIN_SILENCE_MS, ge=40.0, le=500.0)
@@ -172,7 +180,13 @@ async def health() -> dict[str, Any]:
 @app.post("/api/parse")
 async def parse_endpoint(req: ParseRequest) -> dict[str, Any]:
     try:
-        lines = parse_script_text(req.script_text, source_name="script.txt")
+        lines = parse_script_text(
+            req.script_text,
+            source_name="script.txt",
+            default_voice_id=req.default_voice_id or DEFAULT_VOICE_ID,
+            default_speaker=req.default_speaker or DEFAULT_VOICE_NAME,
+            voice_catalog=req.voice_catalog,
+        )
     except ValueError as exc:
         return {"ok": False, "error": str(exc), "lines": [], "voices": []}
 
@@ -245,7 +259,13 @@ async def generate_endpoint(req: GenerateRequest) -> StreamingResponse:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
     try:
-        lines = parse_script_text(req.script_text, source_name="script.txt")
+        lines = parse_script_text(
+            req.script_text,
+            source_name="script.txt",
+            default_voice_id=req.default_voice_id or DEFAULT_VOICE_ID,
+            default_speaker=req.default_speaker or DEFAULT_VOICE_NAME,
+            voice_catalog=req.voice_catalog,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
