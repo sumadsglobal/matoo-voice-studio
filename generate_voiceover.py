@@ -27,8 +27,9 @@ import subprocess
 import sys
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Container
 from dataclasses import dataclass, replace
+from itertools import groupby
 from pathlib import Path
 
 import numpy as np
@@ -215,12 +216,12 @@ _EVERYDAY_WORDS = frozenset(
     guys had happy hard has have hello help here hey hi home hot hows how if im in is isnt it its just
     keep know last later lets like little lol long look looks lot love made make many maybe mean more
     morning most much must my nah name need never new next nice no nope not nothing now number of off oh
-    ok okay old omg on once one only open or other our out over part people pick place play please point
-    put ready really right said same saw say says see seen should show so some something soon sorry start
+    ok okay old omg on once only open or other our out over part people pick place play please point put
+    ready really right said same saw say says see seen should show so some something soon sorry start
     still stop such sure take tell ten than thank thanks that thats the then there these thing things
-    think this those three through time to today together tomorrow too try two ugh under up use very wait
-    want was watch way well went were what whats when where which while who whos whole why will wish with
-    woah wont work world would wow yay yeah year yep yes yesterday yet your""".split()
+    think this those through time to today together tomorrow too try ugh under up use very wait want was
+    watch way well went were what whats when where which while who whos whole why wish with woah wont
+    work world would wow yay yeah year yep yes yesterday yet your""".split()
 )
 
 
@@ -232,13 +233,28 @@ def _could_be_speaker_label(label: str) -> bool:
     )
 
 
+def _is_everyday(label: str) -> bool:
+    """Is this only everyday words and numbers ("no way", "number 44")?"""
+    return all(w in _EVERYDAY_WORDS or w.isdigit() for w in label.lower().split())
+
+
+def _match_alias(work: str) -> re.Match[str] | None:
+    """Match "x VOICE ID: <id>" or "x = <id>" when nothing else is on the line."""
+    return None if (" - " in work or " — " in work or "|" in work) else VOICE_ALIAS_RE.match(work)
+
+
 def _split_dialogue_line(
     work: str, is_name: Callable[[str], bool]
 ) -> tuple[str | None, str, str | None]:
     """
     Split one line of dialogue into (speaker, text, voice_id); speaker and voice_id are None
-    when the line doesn't have them. is_name says whether a lowercase name is already known.
+    when the line doesn't have them. is_name says whether a lowercase name is already known,
+    so names that don't look like one ("Dr. Smith", "The Big Bad Wolf") are recognized too.
     """
+
+    def name_like(token: str) -> bool:
+        return _looks_like_speaker_name(token) or is_name(token.lower())
+
     # Explicit "VOICE ID: <id>" tag anywhere on the line
     voice_id: str | None = None
     vid_match = EXPLICIT_VOICE_ID_RE.search(work)
@@ -264,10 +280,10 @@ def _split_dialogue_line(
             if not voice_id and _looks_like_voice_id(parts[-1]):
                 voice_id = parts.pop()
             if len(parts) >= 2:
-                if _looks_like_speaker_name(parts[0]) and not _looks_like_speaker_name(parts[-1]):
+                if name_like(parts[0]) and not name_like(parts[-1]):
                     speaker = parts[0]
                     text = " | ".join(parts[1:])
-                elif _looks_like_speaker_name(parts[-1]):
+                elif name_like(parts[-1]):
                     speaker = parts[-1]
                     text = " | ".join(parts[:-1])
                 else:
@@ -284,7 +300,7 @@ def _split_dialogue_line(
             if not voice_id and _looks_like_voice_id(cand_right):
                 voice_id = cand_right
                 text = cand_text
-            elif _looks_like_speaker_name(cand_right):
+            elif name_like(cand_right):
                 speaker = cand_right
                 text = cand_text
 
@@ -294,9 +310,7 @@ def _split_dialogue_line(
         if colon_match:
             cand_spk = colon_match.group("speaker").strip()
             cand_text = colon_match.group("text").strip()
-            if not cand_text.startswith("//") and (
-                _looks_like_speaker_name(cand_spk) or _looks_like_voice_id(cand_spk)
-            ):
+            if not cand_text.startswith("//") and (name_like(cand_spk) or _looks_like_voice_id(cand_spk)):
                 if not voice_id and _looks_like_voice_id(cand_spk):
                     voice_id = cand_spk
                     text = cand_text
@@ -309,7 +323,7 @@ def _split_dialogue_line(
         if br_match:
             cand_spk = br_match.group("speaker").strip()
             cand_text = br_match.group("text").strip()
-            if _looks_like_speaker_name(cand_spk) and cand_text:
+            if name_like(cand_spk) and cand_text:
                 speaker = cand_spk
                 text = cand_text
 
@@ -328,6 +342,91 @@ def _split_dialogue_line(
 
     # Clean stray trailing separators/quotes on dialogue text
     return speaker, text.strip().strip("-–—|").strip(), voice_id
+
+
+def _find_speaker_definitions(content: list[tuple[int, str]], voice_names: Container[str]) -> set[int]:
+    """
+    Line numbers of the "x VOICE ID: <id>" lines that name a speaker instead of being said:
+    "jack VOICE ID: <id>" in a list of speakers or above jack's lines, but not "Now pick a shirt.
+    VOICE ID: <id>". `content` holds (line number, line); `voice_names` are lowercase.
+    """
+    labels: dict[int, tuple[str, str]] = {}  # position -> (lowercase x, voice ID) if x could be a name
+    found: set[int] = set()  # the positions that do name a speaker
+    own_ids = False  # does some line to say clearly have just its own VOICE ID?
+    others: list[int] = []
+    for pos, (_, work) in enumerate(content):
+        alias = _match_alias(work)
+        if not alias:
+            others.append(pos)
+            continue
+        label = alias.group("speaker").strip()
+        if alias.group("eq") or work.startswith("@"):
+            found.add(pos)
+        elif not _could_be_speaker_label(label):
+            own_ids = True
+            continue
+        labels[pos] = (label.lower(), alias.group("voice_id"))
+
+    # What the other lines say: who speaks, who was given which voice, which lines fit in a block
+    listed = {label for label, _ in labels.values()}
+    used: set[str] = set()
+    given: dict[str, str] = {}  # voice ID -> the speaker it was given to, on a line or in a list
+    by_name: set[int] = set()  # a speaker but no VOICE ID: "hi - adam", "adam: hi", "adam:"
+    untagged: set[int] = set()  # no VOICE ID and no known speaker
+    for pos in others:
+        work = content[pos][1]
+        header = SPEAKER_HEADER_RE.match(work)
+        if header:
+            speaker, text, vid = header.group("b_spk") or header.group("c_spk"), "", None
+        else:
+            speaker, text, vid = _split_dialogue_line(work, lambda k: k in voice_names or k in listed)
+        name = (speaker or "").strip().lower()
+        if name:
+            used.add(name)
+        if vid:
+            if name:
+                given.setdefault(vid, name)
+            elif text:
+                own_ids = True
+        else:
+            if name and not _is_everyday(name):
+                by_name.add(pos)
+            if text and name not in voice_names and name not in listed:
+                untagged.add(pos)
+
+    sure = found | {pos for pos, (label, _) in labels.items() if label in used}
+    for pos, (label, _) in labels.items():
+        if pos in sure or label in voice_names or _ROLE_LABEL_RE.fullmatch(label):
+            found.add(pos)
+
+    # A list of speakers can also name some who have no lines in this script
+    for is_run, group in groupby(range(len(content)), key=labels.__contains__):
+        run = list(group)
+        if not is_run:
+            continue
+        last_sure = max((pos for pos in run if pos in sure), default=-1)
+        is_list = any(labels[pos][0] in used for pos in run) or (
+            run[0] == 0 and run[-1] + 1 in by_name and not own_ids
+        )
+        voices: set[str] = set()
+        for pos in run:
+            label, vid = labels[pos]
+            if pos < last_sure or (is_list and vid not in voices and not _is_everyday(label)):
+                found.add(pos)
+            voices.add(vid)
+            if pos in found and len(run) > 1:
+                given.setdefault(vid, label)
+
+    # The rest are names only if the script is in blocks, where every name has untagged lines below
+    # it. If they all have one and the same voice, they aren't different speakers but lines to say.
+    rest = {pos: labels[pos] for pos in labels if pos not in found}
+    one_voice = len({x for x, _ in rest.values()}) > 1 and len({vid for _, vid in labels.values()}) == 1
+    if not own_ids and not one_voice and all(
+        pos + 1 in untagged and not _is_everyday(label) and given.get(vid, label) == label
+        for pos, (label, vid) in rest.items()
+    ):
+        found.update(rest)
+    return {content[pos][0] for pos in found}
 
 
 def _short_voice_name(name: str) -> str:
@@ -380,9 +479,9 @@ def parse_script_text(
       - `speaker: dialogue` or `[speaker] dialogue` or `**speaker:** dialogue`
       - `dialogue | speaker | <voice_id>` or `dialogue - <voice_id>`
       - Screenplay blocks (`speaker:` or `speaker VOICE ID: <id>` on its own line, then that
-        speaker's lines). `speaker = <id>` always names a speaker; `x VOICE ID: <id>` names one
-        only if x is a speaker elsewhere, a voice name, a label like "Speaker 1", or a block's
-        first line. Otherwise x is a line to say.
+        speaker's lines), or a list of speakers with their VOICE IDs
+      - `x = <id>` always names a speaker. `x VOICE ID: <id>` can also be a short line to say:
+        see _find_speaker_definitions
       - Plain text lines with no speaker/ID at all (the last named speaker, else the default voice)
 
     Every line records how its voice was chosen (ScriptLine.voice_source):
@@ -422,64 +521,7 @@ def parse_script_text(
         work = LEADING_NUM_RE.sub("", stripped)
         content.append((line_no, BOLD_PREFIX_RE.sub(r"\1 ", work).strip()))
 
-    def alias_on(work: str) -> re.Match[str] | None:
-        """Match "x VOICE ID: <id>" or "x = <id>" when nothing else is on the line."""
-        return None if (" - " in work or " — " in work or "|" in work) else VOICE_ALIAS_RE.match(work)
-
-    def find_definitions() -> set[int]:
-        """
-        Which "x VOICE ID: <id>" lines name a speaker rather than being said. "Now pick a
-        shirt. VOICE ID: <id>" is a line to say; "jack VOICE ID: <id>" above jack's lines is not.
-        """
-        definitions: set[int] = set()
-        unsure: list[tuple[int, int, str]] = []  # (position in content, line number, lowercase name)
-        named: set[str] = set()  # speakers named by other lines: "hi - adam", "adam: hi", "adam:"
-        lines_have_own_ids = False  # some line to say clearly carries its own VOICE ID
-        for pos, (line_no, work) in enumerate(content):
-            alias = alias_on(work)
-            if alias:
-                label = alias.group("speaker").strip()
-                if alias.group("eq") or work.startswith("@"):
-                    definitions.add(line_no)
-                elif _could_be_speaker_label(label):
-                    unsure.append((pos, line_no, label.lower()))
-                else:
-                    lines_have_own_ids = True
-                continue
-            hdr = SPEAKER_HEADER_RE.match(work)
-            if hdr:
-                named.add((hdr.group("b_spk") or hdr.group("c_spk") or "").strip().lower())
-                continue
-            speaker, text, vid = _split_dialogue_line(work, lambda k: k in name_index)
-            if speaker:
-                named.add(speaker.strip().lower())
-            elif vid and text:
-                lines_have_own_ids = True
-
-        def is_plain(pos: int) -> bool:
-            """A line to say with no speaker and no VOICE ID of its own."""
-            if pos >= len(content):
-                return False
-            work = content[pos][1]
-            if alias_on(work) or SPEAKER_HEADER_RE.match(work):
-                return False
-            speaker, text, vid = _split_dialogue_line(work, lambda k: k in name_index)
-            return bool(text) and not speaker and not vid
-
-        for pos, line_no, name in unsure:
-            if (
-                name in name_index
-                or _ROLE_LABEL_RE.fullmatch(name)
-                or any(n == name or n.startswith(name + " ") for n in named)
-            ):
-                definitions.add(line_no)
-            elif lines_have_own_ids or all(w in _EVERYDAY_WORDS for w in name.split()) or not is_plain(pos + 1):
-                lines_have_own_ids = True
-            else:
-                definitions.add(line_no)  # a block: this name, then that speaker's lines
-        return definitions
-
-    definitions = find_definitions()
+    definitions = _find_speaker_definitions(content, name_index)
 
     def run_pass(
         tagged: dict[str, str], reserved: set[str]
