@@ -27,6 +27,7 @@ import subprocess
 import sys
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -141,9 +142,10 @@ EXPLICIT_VOICE_ID_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Standalone speaker alias line: "@adam = ID", "adam = ID", "adam VOICE ID: ID"
+# "adam VOICE ID: ID" / "adam = ID" / "@adam = ID" on a line of its own. This can also be a short
+# line to say with its own VOICE ID ("Now pick a shirt. VOICE ID: ID"); parse_script_text decides.
 VOICE_ALIAS_RE = re.compile(
-    r"^@?(?P<speaker>[A-Za-z0-9 _.-]{1,32}?)\s*(?:VOICE\s*_?\s*ID\s*[:=\-]|=)\s*(?P<voice_id>[A-Za-z0-9_-]{8,})\s*$",
+    r"^@?(?P<speaker>[A-Za-z0-9 _.-]{1,32}?)\s*(?:VOICE\s*_?\s*ID\s*[:=\-]|(?P<eq>=))\s*(?P<voice_id>[A-Za-z0-9_-]{8,})\s*$",
     re.IGNORECASE,
 )
 
@@ -196,6 +198,138 @@ def _looks_like_speaker_name(token: str) -> bool:
     return 1 <= len(words) <= 3
 
 
+# Labels for speakers without a name: "Narrator", "Speaker 1", "Girl", "Mom"
+_ROLE_LABEL_RE = re.compile(
+    r"(?:speaker|person|voice|character|narrator|host|guest|interviewer|announcer|player|viewer|actor"
+    r"|man|woman|boy|girl|guy|lady|kid|male|female|mom|mum|dad|mother|father|brother|sister|friend|teacher|student)"
+    r"(?:\s*\d{1,2}|\s+[a-z])?",
+    re.IGNORECASE,
+)
+_NAME_ABBREVIATIONS = {"dr.", "jr.", "mr.", "mrs.", "ms.", "prof.", "sr.", "st."}
+# Everyday words: a label made only of these ("no way", "oh my gosh") is a line to say, not a name.
+# Pronouns are left out because people do label speakers "me" and "you".
+_EVERYDAY_WORDS = frozenset(
+    """a about again all also am an and any are as at away back bad be because been before best better big
+    but by bye can cant come cool could day did didnt different do does dont done down each even every
+    everything fine first for from fun get getting give go going gonna good gosh got gotta great guess
+    guys had happy hard has have hello help here hey hi home hot hows how if im in is isnt it its just
+    keep know last later lets like little lol long look looks lot love made make many maybe mean more
+    morning most much must my nah name need never new next nice no nope not nothing now number of off oh
+    ok okay old omg on once one only open or other our out over part people pick place play please point
+    put ready really right said same saw say says see seen should show so some something soon sorry start
+    still stop such sure take tell ten than thank thanks that thats the then there these thing things
+    think this those three through time to today together tomorrow too try two ugh under up use very wait
+    want was watch way well went were what whats when where which while who whos whole why will wish with
+    woah wont work world would wow yay yeah year yep yes yesterday yet your""".split()
+)
+
+
+def _could_be_speaker_label(label: str) -> bool:
+    """Could "<label> VOICE ID: <id>" name a speaker, or is <label> clearly a line to say?"""
+    words = label.split()
+    return 1 <= len(words) <= 4 and all(
+        not w.endswith(".") or w.lower() in _NAME_ABBREVIATIONS or len(w) == 2 for w in words
+    )
+
+
+def _split_dialogue_line(
+    work: str, is_name: Callable[[str], bool]
+) -> tuple[str | None, str, str | None]:
+    """
+    Split one line of dialogue into (speaker, text, voice_id); speaker and voice_id are None
+    when the line doesn't have them. is_name says whether a lowercase name is already known.
+    """
+    # Explicit "VOICE ID: <id>" tag anywhere on the line
+    voice_id: str | None = None
+    vid_match = EXPLICIT_VOICE_ID_RE.search(work)
+    if vid_match:
+        voice_id = vid_match.group("voice_id").strip()
+        before = work[: vid_match.start()].rstrip(" \t-|–—,")
+        after_raw = work[vid_match.end() :].lstrip()
+        if after_raw.startswith(":"):
+            after = after_raw[1:].lstrip()
+            work = f"{before}: {after}".strip() if (before and after) else (before or after)
+        else:
+            after = after_raw.lstrip(" \t-|–—:,")
+            work = f"{before} {after}".strip() if (before and after) else (before or after)
+
+    speaker: str | None = None
+    text: str = work
+
+    # Pipe-separated formats ("dialogue | speaker | voice_id" or "speaker | dialogue")
+    if "|" in work:
+        parts = [p.strip() for p in work.split("|") if p.strip()]
+        if len(parts) >= 2:
+            # Check if last part is a raw voice ID
+            if not voice_id and _looks_like_voice_id(parts[-1]):
+                voice_id = parts.pop()
+            if len(parts) >= 2:
+                if _looks_like_speaker_name(parts[0]) and not _looks_like_speaker_name(parts[-1]):
+                    speaker = parts[0]
+                    text = " | ".join(parts[1:])
+                elif _looks_like_speaker_name(parts[-1]):
+                    speaker = parts[-1]
+                    text = " | ".join(parts[:-1])
+                else:
+                    text = " ".join(parts)
+            elif len(parts) == 1:
+                text = parts[0]
+
+    # Suffix dash ("dialogue - speaker" or "dialogue - <raw_voice_id>")
+    if speaker is None:
+        dash_match = SUFFIX_DASH_RE.match(text)
+        if dash_match:
+            cand_text = dash_match.group("text").strip()
+            cand_right = dash_match.group("speaker").strip()
+            if not voice_id and _looks_like_voice_id(cand_right):
+                voice_id = cand_right
+                text = cand_text
+            elif _looks_like_speaker_name(cand_right):
+                speaker = cand_right
+                text = cand_text
+
+    # Prefix colon ("adam: hello") or prefix bracket ("[adam] hello")
+    if speaker is None:
+        colon_match = PREFIX_COLON_RE.match(text)
+        if colon_match:
+            cand_spk = colon_match.group("speaker").strip()
+            cand_text = colon_match.group("text").strip()
+            if not cand_text.startswith("//") and (
+                _looks_like_speaker_name(cand_spk) or _looks_like_voice_id(cand_spk)
+            ):
+                if not voice_id and _looks_like_voice_id(cand_spk):
+                    voice_id = cand_spk
+                    text = cand_text
+                else:
+                    speaker = cand_spk
+                    text = cand_text
+
+    if speaker is None:
+        br_match = PREFIX_BRACKET_RE.match(text)
+        if br_match:
+            cand_spk = br_match.group("speaker").strip()
+            cand_text = br_match.group("text").strip()
+            if _looks_like_speaker_name(cand_spk) and cand_text:
+                speaker = cand_spk
+                text = cand_text
+
+    # Trailing parenthetical speaker ("hello world (adam)")
+    if speaker is None:
+        paren_match = SUFFIX_PAREN_RE.match(text)
+        if paren_match:
+            cand_spk = paren_match.group("speaker").strip()
+            cand_text = paren_match.group("text").strip()
+            if not voice_id and _looks_like_voice_id(cand_spk):
+                voice_id = cand_spk
+                text = cand_text
+            elif is_name(cand_spk.lower()):
+                speaker = cand_spk
+                text = cand_text
+
+    # Clean stray trailing separators/quotes on dialogue text
+    return speaker, text.strip().strip("-–—|").strip(), voice_id
+
+
 def _short_voice_name(name: str) -> str:
     """'Adam - Compelling' -> 'adam', 'Liam – Energetic' -> 'liam'."""
     return re.split(r"[-–—]", name.strip().lower(), maxsplit=1)[0].strip()
@@ -241,11 +375,15 @@ def parse_script_text(
     """
     Universal, forgiving script parser. Accepts virtually any format:
       - `dialogue - speaker VOICE ID: <id>`
+      - `dialogue VOICE ID: <id>` (that line only, in that voice)
       - `dialogue - speaker` or `dialogue — speaker` or `dialogue | speaker`
       - `speaker: dialogue` or `[speaker] dialogue` or `**speaker:** dialogue`
       - `dialogue | speaker | <voice_id>` or `dialogue - <voice_id>`
-      - Screenplay blocks (`speaker:` or `speaker VOICE ID: <id>` on its own line)
-      - Plain text lines with no speaker/ID at all (uses previous or default voice)
+      - Screenplay blocks (`speaker:` or `speaker VOICE ID: <id>` on its own line, then that
+        speaker's lines). `speaker = <id>` always names a speaker; `x VOICE ID: <id>` names one
+        only if x is a speaker elsewhere, a voice name, a label like "Speaker 1", or a block's
+        first line. Otherwise x is a line to say.
+      - Plain text lines with no speaker/ID at all (the last named speaker, else the default voice)
 
     Every line records how its voice was chosen (ScriptLine.voice_source):
       tag     - a VOICE ID given for that speaker anywhere in the script (it also applies
@@ -274,12 +412,82 @@ def parse_script_text(
         vid for _, vid in BUILTIN_PREMADE_VOICES if vid != default_voice_id
     ]
 
+    content: list[tuple[int, str]] = []  # (line number, cleaned line) for every non-empty line
+    for line_no, raw_line in enumerate(cleaned_text.splitlines(), start=1):
+        # Collapse runs of whitespace: harmless for speech, and keeps every regex below linear
+        stripped = re.sub(r"\s+", " ", raw_line).strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        # Remove optional list numbering and markdown bold on a leading speaker ("1. **Adam**: ...")
+        work = LEADING_NUM_RE.sub("", stripped)
+        content.append((line_no, BOLD_PREFIX_RE.sub(r"\1 ", work).strip()))
+
+    def alias_on(work: str) -> re.Match[str] | None:
+        """Match "x VOICE ID: <id>" or "x = <id>" when nothing else is on the line."""
+        return None if (" - " in work or " — " in work or "|" in work) else VOICE_ALIAS_RE.match(work)
+
+    def find_definitions() -> set[int]:
+        """
+        Which "x VOICE ID: <id>" lines name a speaker rather than being said. "Now pick a
+        shirt. VOICE ID: <id>" is a line to say; "jack VOICE ID: <id>" above jack's lines is not.
+        """
+        definitions: set[int] = set()
+        unsure: list[tuple[int, int, str]] = []  # (position in content, line number, lowercase name)
+        named: set[str] = set()  # speakers named by other lines: "hi - adam", "adam: hi", "adam:"
+        lines_have_own_ids = False  # some line to say clearly carries its own VOICE ID
+        for pos, (line_no, work) in enumerate(content):
+            alias = alias_on(work)
+            if alias:
+                label = alias.group("speaker").strip()
+                if alias.group("eq") or work.startswith("@"):
+                    definitions.add(line_no)
+                elif _could_be_speaker_label(label):
+                    unsure.append((pos, line_no, label.lower()))
+                else:
+                    lines_have_own_ids = True
+                continue
+            hdr = SPEAKER_HEADER_RE.match(work)
+            if hdr:
+                named.add((hdr.group("b_spk") or hdr.group("c_spk") or "").strip().lower())
+                continue
+            speaker, text, vid = _split_dialogue_line(work, lambda k: k in name_index)
+            if speaker:
+                named.add(speaker.strip().lower())
+            elif vid and text:
+                lines_have_own_ids = True
+
+        def is_plain(pos: int) -> bool:
+            """A line to say with no speaker and no VOICE ID of its own."""
+            if pos >= len(content):
+                return False
+            work = content[pos][1]
+            if alias_on(work) or SPEAKER_HEADER_RE.match(work):
+                return False
+            speaker, text, vid = _split_dialogue_line(work, lambda k: k in name_index)
+            return bool(text) and not speaker and not vid
+
+        for pos, line_no, name in unsure:
+            if (
+                name in name_index
+                or _ROLE_LABEL_RE.fullmatch(name)
+                or any(n == name or n.startswith(name + " ") for n in named)
+            ):
+                definitions.add(line_no)
+            elif lines_have_own_ids or all(w in _EVERYDAY_WORDS for w in name.split()) or not is_plain(pos + 1):
+                lines_have_own_ids = True
+            else:
+                definitions.add(line_no)  # a block: this name, then that speaker's lines
+        return definitions
+
+    definitions = find_definitions()
+
     def run_pass(
         tagged: dict[str, str], reserved: set[str]
     ) -> tuple[list[ScriptLine], dict[str, str]]:
         """
         One parse pass. `tagged` = speaker key -> first VOICE ID given for that speaker;
         `reserved` = voices chosen anywhere in the script, which auto-picks must avoid.
+        Lines with only a VOICE ID come back with speaker "" and are named after the last pass.
         """
         lines: list[ScriptLine] = []
         known: dict[str, tuple[str, str]] = {k: (v, "tag") for k, v in tagged.items()}
@@ -317,21 +525,12 @@ def parse_script_text(
             remember(speaker, *result)
             return result
 
-        for line_no, raw_line in enumerate(cleaned_text.splitlines(), start=1):
-            # Collapse runs of whitespace: harmless for speech, and keeps every regex below linear
-            stripped = re.sub(r"\s+", " ", raw_line).strip()
-            if not stripped or stripped.startswith("#"):
-                continue
-
-            # Remove optional markdown bold on leading speaker & list numbering ("1. Adam: ...")
-            work = LEADING_NUM_RE.sub("", stripped)
-            work = BOLD_PREFIX_RE.sub(r"\1 ", work).strip()
-
-            # 1. Standalone speaker alias definition ("@adam = ID" or "adam VOICE ID: ID")
-            alias_match = VOICE_ALIAS_RE.match(work)
-            if alias_match and " - " not in work and " — " not in work and "|" not in work:
-                spk = alias_match.group("speaker").strip()
-                vid = alias_match.group("voice_id").strip()
+        for line_no, work in content:
+            # 1. A speaker's voice ("@adam = ID" or "adam VOICE ID: ID" naming a speaker)
+            if line_no in definitions:
+                alias = VOICE_ALIAS_RE.match(work)
+                spk = alias.group("speaker").strip()
+                vid = alias.group("voice_id").strip()
                 remember(spk, vid, "tag")
                 active = (spk, vid, "tag")
                 continue
@@ -345,114 +544,33 @@ def parse_script_text(
                     active = (spk, vid, src)
                     continue
 
-            # 3. Extract any explicit "VOICE ID: <id>" tag anywhere on the line
-            explicit_voice_id: str | None = None
-            vid_match = EXPLICIT_VOICE_ID_RE.search(work)
-            if vid_match:
-                explicit_voice_id = vid_match.group("voice_id").strip()
-                before = work[: vid_match.start()].rstrip(" \t-|–—,")
-                after_raw = work[vid_match.end() :].lstrip()
-                if after_raw.startswith(":"):
-                    after = after_raw[1:].lstrip()
-                    work = f"{before}: {after}".strip() if (before and after) else (before or after)
-                else:
-                    after = after_raw.lstrip(" \t-|–—:,")
-                    work = f"{before} {after}".strip() if (before and after) else (before or after)
-
-            speaker: str | None = None
-            text: str = work
-
-            # 4. Try pipe-separated formats ("dialogue | speaker | voice_id" or "speaker | dialogue")
-            if "|" in work:
-                parts = [p.strip() for p in work.split("|") if p.strip()]
-                if len(parts) >= 2:
-                    # Check if last part is a raw voice ID
-                    if not explicit_voice_id and _looks_like_voice_id(parts[-1]):
-                        explicit_voice_id = parts.pop()
-                    if len(parts) >= 2:
-                        if _looks_like_speaker_name(parts[0]) and not _looks_like_speaker_name(parts[-1]):
-                            speaker = parts[0]
-                            text = " | ".join(parts[1:])
-                        elif _looks_like_speaker_name(parts[-1]):
-                            speaker = parts[-1]
-                            text = " | ".join(parts[:-1])
-                        else:
-                            text = " ".join(parts)
-                    elif len(parts) == 1:
-                        text = parts[0]
-
-            # 5. Try suffix dash ("dialogue - speaker" or "dialogue - <raw_voice_id>")
-            if speaker is None:
-                dash_match = SUFFIX_DASH_RE.match(text)
-                if dash_match:
-                    cand_text = dash_match.group("text").strip()
-                    cand_right = dash_match.group("speaker").strip()
-                    if not explicit_voice_id and _looks_like_voice_id(cand_right):
-                        explicit_voice_id = cand_right
-                        text = cand_text
-                    elif _looks_like_speaker_name(cand_right):
-                        speaker = cand_right
-                        text = cand_text
-
-            # 6. Try prefix colon ("adam: hello") or prefix bracket ("[adam] hello")
-            if speaker is None:
-                colon_match = PREFIX_COLON_RE.match(text)
-                if colon_match:
-                    cand_spk = colon_match.group("speaker").strip()
-                    cand_text = colon_match.group("text").strip()
-                    if not cand_text.startswith("//") and (
-                        _looks_like_speaker_name(cand_spk) or _looks_like_voice_id(cand_spk)
-                    ):
-                        if not explicit_voice_id and _looks_like_voice_id(cand_spk):
-                            explicit_voice_id = cand_spk
-                            text = cand_text
-                        else:
-                            speaker = cand_spk
-                            text = cand_text
-
-            if speaker is None:
-                br_match = PREFIX_BRACKET_RE.match(text)
-                if br_match:
-                    cand_spk = br_match.group("speaker").strip()
-                    cand_text = br_match.group("text").strip()
-                    if _looks_like_speaker_name(cand_spk) and cand_text:
-                        speaker = cand_spk
-                        text = cand_text
-
-            # 7. Try trailing parenthetical speaker ("hello world (adam)")
-            if speaker is None:
-                paren_match = SUFFIX_PAREN_RE.match(text)
-                if paren_match:
-                    cand_spk = paren_match.group("speaker").strip()
-                    cand_text = paren_match.group("text").strip()
-                    if not explicit_voice_id and _looks_like_voice_id(cand_spk):
-                        explicit_voice_id = cand_spk
-                        text = cand_text
-                    elif cand_spk.lower() in known or cand_spk.lower() in name_index:
-                        speaker = cand_spk
-                        text = cand_text
-
-            # Clean stray trailing separators/quotes on dialogue text
-            text = text.strip().strip("-–—|").strip()
+            # 3. A line to say
+            speaker, text, explicit_voice_id = _split_dialogue_line(
+                work, lambda k: k in known or k in name_index
+            )
             if not text:
                 continue
 
-            # 8. Resolve final speaker + voice_id (NEVER fails on plain text!)
-            if explicit_voice_id:
+            # 4. Its voice (NEVER fails on plain text!)
+            if speaker and explicit_voice_id:
                 voice_id, source = explicit_voice_id, "tag"
-                if not speaker:
-                    # Reverse-lookup friendly speaker name if voice_id is known
-                    speaker = next((s for s, (v, _) in known.items() if v == voice_id), voice_id[:8])
                 remember(speaker, voice_id, source)
+                active = (speaker, voice_id, source)
+            elif explicit_voice_id:
+                # Only a VOICE ID, no name: it applies to this line alone, so untagged lines
+                # after it go back to the last named speaker or the default voice
+                speaker, voice_id, source = "", explicit_voice_id, "tag"
+                used_ids.add(voice_id)
             elif speaker:
                 voice_id, source = resolve(speaker)
+                active = (speaker, voice_id, source)
             elif active:
                 speaker, voice_id, source = active
             else:
                 speaker, voice_id, source = default_speaker, default_voice_id, "default"
                 used_ids.add(voice_id)
+                active = (speaker, voice_id, source)
 
-            active = (speaker, voice_id, source)
             v_name, v_cat = voice_meta.get(voice_id, (None, None))
             lines.append(
                 ScriptLine(
@@ -477,6 +595,30 @@ def parse_script_text(
 
     if not lines:
         raise ValueError(f"No dialogue lines found in {source_name}.")
+
+    # Lines with only a VOICE ID: use the speaker who has that voice, else the default speaker's
+    # name for the default voice, else the voice's own name ("Laura"), else the start of the ID
+    speaker_of: dict[str, str] = {}
+    taken: set[str] = set()
+    named = [(line.voice_id, line.speaker) for line in lines if line.speaker]
+    named += [
+        (m.group("voice_id").strip(), m.group("speaker").strip())
+        for m in (VOICE_ALIAS_RE.match(work) for line_no, work in content if line_no in definitions)
+    ]
+    for vid, name in named:
+        speaker_of.setdefault(vid, name)
+        taken.add(name.strip().lower())
+    for line in lines:
+        if line.speaker:
+            continue
+        if line.voice_id not in speaker_of:
+            options = [default_speaker] if line.voice_id == default_voice_id else []
+            if line.voice_name:
+                options += [re.split(r"\s+-\s+|[–—(]", line.voice_name, maxsplit=1)[0].strip(), line.voice_name]
+            label = next((o for o in options if o and o.strip().lower() not in taken), line.voice_id[:8])
+            speaker_of[line.voice_id] = label
+            taken.add(label.strip().lower())
+        line.speaker = speaker_of[line.voice_id]
 
     return lines
 

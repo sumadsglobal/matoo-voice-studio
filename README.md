@@ -55,7 +55,7 @@ Features:
    hey, whos the ugliest person in your house - adam VOICE ID: QAmlwgbPtjxpk7u98Qs9
    its definitely my sister, shes so ugly - jack john VOICE ID: 7EzWGsX10sAS4c9m9cPf
    ```
-   *(Once a speaker's `VOICE ID` appears anywhere in the script, their other lines can just end with `- adam`. A name with no `VOICE ID` is matched to a voice of that name in your account; the CLI prints which voice each speaker got.)*
+   *(Once a speaker's `VOICE ID` appears anywhere in the script, their other lines can just end with `- adam`. A name with no `VOICE ID` is matched to a voice of that name in your account; the CLI prints which voice each speaker got. A line can also end with just `VOICE ID: <id>` and no name: that voice is used for that line only, and lines with no tag use the default voice.)*
 2. Double-click **`RUN.bat`** (or drag & drop any `.txt` file onto `RUN.bat`).
 3. Output is saved to `output/<script_name>_final.mp3`.
 
